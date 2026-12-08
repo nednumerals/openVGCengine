@@ -17,9 +17,16 @@ from collections import Counter
 import numpy as np
 import torch
 import websockets
+from vgc_trainer import gpu_lock
 
 COACH = "openvgccoach"
 DEBUG = False
+
+
+
+
+
+COACH_REPLIES = {"reply_policy": False, "replies": "self"}
 
 
 def _id(name: str) -> str:
@@ -92,12 +99,13 @@ def read_turn(lines: list[str], side: str, turn: int, agent, ls, ckpt: str, n: i
                 ls.rng, ls.np_rng = random.Random(sd), np.random.default_rng(sd)
                 try:
                     ls.choose(d.tracker, tracked_request(d, side), d.sheets[side], d.sheets[foe], d.bring, d.masks, d.ctx, None, None,
-                              reply_temp=1.0, arm=live_arm(), **closed_world(d, foe))
+                              reply_temp=1.0, arm={**live_arm("buddy"), **COACH_REPLIES}, **closed_world(d, foe))
                 except Exception as e:
                     print(f"coach: turn {turn} without the search ({type(e).__name__}: {str(e)[:120]})", flush=True)
                     break
-                q, cands = ls.last["q"], ls.last["cands"]
-                picks.append(tuple(tuple(c) for c in cands[int(np.argmax(q))]))
+
+
+                picks.append(tuple(tuple(c) for c in ls.last["cands"][ls.last["chosen"]]))
                 runs.append((ls.last.get("replies") or [], list(ls.last.get("foe_bring") or [])))
                 if DEBUG:
                     print(f"coach: search {i + 1} done at {time.time() - t0:.1f} s", flush=True)
@@ -193,7 +201,8 @@ async def watch(port: int, user: str, agent, ls, ckpt: str, n: int = 2, find_for
                     continue
                 done_turns.add(turn)
                 try:
-                    panel = await loop.run_in_executor(None, read_turn, snap, side, turn, agent, ls, ckpt, n)
+
+                    panel = await loop.run_in_executor(None, gpu_lock.locked(read_turn), snap, side, turn, agent, ls, ckpt, n)
                 except Exception as e:
                     print(f"coach: {user} turn {turn} no panel ({type(e).__name__}: {str(e)[:120]})", flush=True)
                     panel = None

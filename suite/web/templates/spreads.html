@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}{{ _("Tune spreads") }} · openVGCengine{% endblock %}
+{% block main %}
+
+{% set no_sheets = true %}
+<div class="card">
+  <h1>{{ _("Tune spreads") }}</h1>
+  <p>{{ _("Each of your Pokémon's spread tuned into a field on the damage calc: which hits it survives, what it knocks out in one hit, and where moving first decides the exchange.") }}</p>
+  <form method="post" action="/spreads">
+    {% include "_format_pick.html" %}
+    <label for="team">{{ _("Your team") }} {% include "_team_help.html" %}</label>
+    <textarea id="team" name="team" required data-team></textarea>
+    <div class="row">
+      <div><label for="field">{{ _("Against") }}</label>
+        <select id="field" name="field">
+          {% if has_meta_field() %}<option value="meta" data-format="{{ meta_format }}">{{ _("Current Metagame") }}</option>{% endif %}
+          {% set bks = team_buckets() %}{% if bks %}<optgroup label="{{ _('Your team buckets') }}">
+          {% for b in bks %}<option value="bucket:{{ b }}" data-format="{{ bucket_format(b) }}">{{ _("Bucket: {name}", name=b) }}</option>{% endfor %}</optgroup>{% endif %}
+        </select>
+        {% include "_bucket_pick.html" %}
+        {% if not bks and not has_meta_field() %}<div class="small">{{ _("<b>No field yet:</b> make a <a href=\"/buckets\">team bucket</a> of the teams you expect to face, then pick it here.")|safe }}</div>{% endif %}
+        <div class="small muted"><a href="/buckets">{{ _("Buckets") }}</a></div></div>
+    </div>
+    <p class="small"><a href="/docs#spreads">{{ _("How it works") }}</a></p>
+    {% set sm = smogon_month() if smogon_month is defined else none %}
+    <p class="small muted">{{ _("Ladder usage: Smogon's stats, {month}", month=sm) if sm else _("Ladder usage: not installed") }} ·
+      <a href="https://www.smogon.com/stats/" target="_blank" rel="noopener">{{ _("Smogon's usage stats") }}</a>{{ _(", shipped with the app") }}</p>
+    <button class="btn" type="submit">{{ _("Tune the spreads") }}</button>
+  </form>
+</div>
+{% include "_history.html" %}
+{% endblock %}

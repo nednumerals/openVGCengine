@@ -43,10 +43,10 @@
     <div class="row">
       <div><label for="side">{{ _("Whose decisions?") }}</label>
         <select id="side" name="side"><option value="both">{{ _("Both players") }}</option><option value="p1">{{ _("Player 1") }}</option><option value="p2">{{ _("Player 2") }}</option></select></div>
-      <div><label for="depth">{{ _("How deep?") }}</label>
-        <select id="depth" name="depth"><option value="fast">{{ _("Quick: the model's first read") }}</option><option value="standard">{{ _("Searched: 4 searches a turn") }}</option><option value="deep">{{ _("Deep: 8 searches a turn (the slowest)") }}</option></select></div>
     </div>
-    <p class="small muted" style="margin-top: 8px">{{ _("Searched and Deep look ahead on every turn the way the bot does when it plays, and score the line that was played next to the best one they find. One search alone often changes its mind, so a turn only reads as costly when most of them agree.") }}</p>
+    {% from "_search_mode.html" import search_mode %}<input type="hidden" name="_checks" value="1">
+    {{ search_mode("deep") }}
+    <p class="small" style="margin-top: 8px"><a href="/docs#analyze">{{ _("How this works") }}</a></p>
     <details{% if prefill and (prefill.paste_p1 or prefill.paste_p2) %} open{% endif %}>
       <summary>{{ _("Team exports (optional)") }}</summary>
       <p class="small muted">{% if prefill and (prefill.paste_p1 or prefill.paste_p2) %}{{ _("Exact spreads instead of usage guesses - the sets the last analysis played with: change any of them and analyze again.") }}{% else %}{{ _("Exact spreads instead of usage guesses.") }}{% endif %}</p>
@@ -56,8 +56,9 @@
       </div>
     </details>
     <button class="btn" type="submit">{{ _("Analyze") }}</button>
-    {% if prefill and (prefill.side or prefill.depth) %}<script>  // (a deep link's choices, #18)
-      {% for k in ('side', 'depth') if prefill[k] %}document.getElementById("{{ k }}").value = {{ prefill[k]|tojson }};{% endfor %}
+    {% if prefill and (prefill.side or prefill.search) %}<script>  // (a deep link's choices, #18)
+      {% if prefill.side %}document.getElementById("side").value = {{ prefill.side|tojson }};{% endif %}
+      {% if prefill.search %}{ const d = document.querySelector('[name="deep"]'); if (d && d.type === "checkbox") d.checked = true; }{% endif %}
     </script>{% endif %}
   </form>
 </div>

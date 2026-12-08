@@ -33,7 +33,13 @@ def _tokens(mine: list[dict], theirs: list[dict], fmt: str | None) -> np.ndarray
 @torch.inference_mode()
 def head_view(agent: Agent, mine: list[dict], theirs: list[dict], fmt: str | None = None) -> np.ndarray:
 
+
+
     x = _tokens(mine, theirs, fmt)
+    if getattr(agent, "value_bring", None) is not None and len(mine) == 6:
+        from vgc_trainer.bring_value import value_probs
+        net, temp = agent.value_bring
+        return value_probs(net.all_options(torch.from_numpy(x).to(agent.dev)).float(), temp)[0].cpu().numpy()
     lead, back, _ = agent.preview(torch.from_numpy(x).to(agent.dev))
     return outcome_probs(lead.float(), back.float())[0].cpu().numpy()
 
@@ -98,7 +104,8 @@ def _top(p: np.ndarray, k: int, extra: np.ndarray | None, k_extra: int) -> np.nd
 
 
 def advise(agent: Agent, mine: list[dict], theirs: list[dict], k: int = 5, games: int = 64, seed: int = 0, k_human: int | None = None,
-           all_rows: bool = False, screen: int = 64, answers: int = 0, progress=None, screen_keep: int = 3, fmt: str | None = None) -> dict:
+           all_rows: bool = False, screen: int = 64, answers: int = 0, progress=None, screen_keep: int = 3, fmt: str | None = None,
+           searched: dict | None = None) -> dict:
 
 
 
@@ -109,14 +116,15 @@ def advise(agent: Agent, mine: list[dict], theirs: list[dict], k: int = 5, games
 
 
 
-    from .brings import Options, derive, play_matrix, screen_answers, screen_counters
-    o = Options(agent, mine, theirs, k, k_human, fmt=fmt)
+    from .brings import Options, derive, play_matrix, screen_answers, screen_counters, value_options
+
+    o = (value_options(agent, mine, theirs, fmt) if all_rows else None) or Options(agent, mine, theirs, k, k_human, fmt=fmt)
     p_me, p_foe, h_me, h_foe = o.p_me, o.p_foe, o.h_me, o.h_foe
     top_me, top_foe, seq_me, seq_foe = o.top_me, o.top_foe, o.seq_me, o.seq_foe
     screened: set[int] = set()
     screened_foe: set[int] = set()
     say = progress or (lambda *a, **k: None)
-    if all_rows:
+    if all_rows and o.source != "value":
         o.n_head_foe, o.n_head_me = len(top_foe), len(top_me)
         say(i18n.t("Screening their fours: their best answers to your usual bring"))
         extra = [int(x) for x in screen_answers(agent, mine, theirs, o, screen, seed + 2000, screen_keep) if x not in set(top_foe.tolist())]
@@ -128,22 +136,34 @@ def advise(agent: Agent, mine: list[dict], theirs: list[dict], k: int = 5, games
         top_me = o.top_me = np.concatenate([top_me, np.array(extra, dtype=top_me.dtype)]) if extra else top_me
     km, kf = len(top_me), len(top_foe)
     say(i18n.t("Bring matrix: {mine} x {theirs} brings", mine=len(o.top_me), theirs=len(o.top_foe)))
-    m = play_matrix(agent, mine, theirs, o, games, seed)
-    se = np.sqrt(m * (1 - m) / max(games, 1))
+    if searched is not None:
+
+
+
+        from .deep import STAGE1, STAGE2, Matchup
+        mm = Matchup(agent, mine, theirs, seed, fmt, options=o, arm=searched)
+        mm.stage1(lambda d, t: say(i18n.t("Searched matrix: {done} of {total} games", done=d, total=t), d, t, "search"))
+        mm.stage2(lambda d, t: say(i18n.t("Refining the cells that decide it: {done} of {total} games", done=d, total=t), d, t, "refine"))
+        m, played = mm.matrix(), mm.played
+        se = np.sqrt(m * (1 - m) / np.maximum(played, 1))
+        games = int(played.max())
+    else:
+        m = play_matrix(agent, mine, theirs, o, games, seed)
+        se = np.sqrt(m * (1 - m) / max(games, 1))
     foe_mix = p_foe[top_foe] / p_foe[top_foe].sum()
     vs_pred = m @ foe_mix
     worst = m.min(1)
     r_mix, c_mix, value = equilibrium(m)
     hp = lambda h, o: None if h is None else round(float(h[o]), 3)
     opt = lambda i: {**_names(mine, seq_me[top_me[i]]), "head_p": round(float(p_me[top_me[i]]), 3), "human_p": hp(h_me, top_me[i]),
-                     "human_only": bool(p_me[top_me[i]] < BOT_MIN_P and i > 0 and int(top_me[i]) not in screened),
+                     "human_only": bool(o.source != "value" and p_me[top_me[i]] < BOT_MIN_P and i > 0 and int(top_me[i]) not in screened),
                      "screened": int(top_me[i]) in screened}
     rep = {
-        "games_per_cell": games, "k": k,
+        "games_per_cell": games, "k": k, "option_source": o.source,
         "my_options": [opt(i) for i in range(km)],
         "their_options": [{**_names(theirs, seq_foe[top_foe[j]]), "head_p": round(float(p_foe[top_foe[j]]), 3),
                            "human_p": hp(h_foe, top_foe[j]),
-                           "human_only": bool(p_foe[top_foe[j]] < BOT_MIN_P and j > 0 and int(top_foe[j]) not in screened_foe),
+                           "human_only": bool(o.source != "value" and p_foe[top_foe[j]] < BOT_MIN_P and j > 0 and int(top_foe[j]) not in screened_foe),
                            "screened": int(top_foe[j]) in screened_foe} for j in range(kf)],
         "matrix": [[round(float(v), 3) for v in row] for row in m], "matrix_se": round(float(se.max()), 3),
         "vs_predicted": [round(float(v), 3) for v in vs_pred],
@@ -166,6 +186,9 @@ def advise(agent: Agent, mine: list[dict], theirs: list[dict], k: int = 5, games
     rep["theirs_view"].update(best_response=int(np.argmax(b["vs_predicted"])), safest=int(np.argmax(b["worst_case"])),
                               **({"best_vs_human": int(np.argmax(b["vs_human"]))} if "vs_human" in b else {}))
     rep["all_rows"] = bool(all_rows)
+    if searched is not None:
+        rep["searched"] = {"arm": searched.get("name", "?"), "stage1": STAGE1, "stage2": STAGE2, "refined": mm.refined,
+                           "games": int(played.sum()), "played": played.tolist(), "passes": list(mm.passes)}
 
 
     rep["summary"] = derive(agent, mine, theirs, o, m, games, seed)

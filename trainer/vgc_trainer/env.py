@@ -13,11 +13,13 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+import time
+
 import numpy as np
 import torch
 import vgc_engine as ve
 
-from .formats import is_champions
+from .formats import is_champions, training_format
 
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_TEAMS = REPO / "tools" / "corpus" / "out" / "teams-sets.json"
@@ -68,9 +70,9 @@ def load_team_file(path: Path) -> list[dict]:
 
     doc = json.loads(Path(path).read_text(encoding="utf8"))
     entries = doc["teams"]
-    fmt = doc.get("format")
-    if is_champions(fmt):
-        fmt = None
+
+
+    fmt = training_format(doc.get("format"))
     probe = ve.BattlePool(1)
     usable = []
     for e in entries:
@@ -112,6 +114,7 @@ class Observation:
     mon_ids: np.ndarray
     mon_features: np.ndarray
     history: np.ndarray
+    calc: np.ndarray | None = None
 
     @staticmethod
     def empty(n: int) -> "Observation":
@@ -206,6 +209,9 @@ def read_masks(pool, m: Masks) -> None:
 
 SHEETS_OPEN = contextvars.ContextVar("sheets_open", default=False)
 
+
+CALC_ON = contextvars.ContextVar("calc_on", default=False)
+
 class VecEnv:
 
 
@@ -228,15 +234,17 @@ class VecEnv:
         self.formats = formats if formats is not None else [None] * len(self.teams)
 
         grng = np.random.default_rng(seed + 0x6E6)
-        self.team_ids = [self.pool.register_team(with_genders(t, grng)) if f is None else self.pool.register_team(with_genders(t, grng), f)
-                         for t, f in zip(self.teams, self.formats)]
+
+        self.reg_teams = [with_genders(t, grng) for t in self.teams]
+        self.team_ids = [self.pool.register_team(t) if f is None else self.pool.register_team(t, f)
+                         for t, f in zip(self.reg_teams, self.formats)]
 
 
         self.sheet_ids = np.zeros((len(self.team_ids), ve.ROSTER_SIZE, ve.MON_IDS), np.int32)
         self.foe_sheet_ids = np.zeros_like(self.sheet_ids)
         for k, tid in enumerate(self.team_ids):
             self.pool.sheet_ids(tid, self.sheet_ids[k])
-            if self.formats[k] is None:
+            if is_champions(self.formats[k]):
                 self.foe_sheet_ids[k] = self.sheet_ids[k]
             else:
                 self.pool.sheet_ids(tid, self.foe_sheet_ids[k], True, *((True,) if open_sheets else ()))
@@ -250,7 +258,11 @@ class VecEnv:
         self.status = np.zeros(n, np.int8)
         self.games_finished = 0
         self.engine_errors: list[str] = []
+        self.failure_dir: Path | None = None
+        self._hist: np.ndarray | None = None
         self.reset_battles(np.arange(n))
+        if CALC_ON.get():
+            self.enable_calc()
 
     def choose_bring(self, k: int) -> np.ndarray:
 
@@ -274,12 +286,70 @@ class VecEnv:
         )
         if self.open_sheets:
             self.pool.set_open_sheets([int(i) for i in idx], True)
+        if self._hist is not None:
+            self._hist_n[idx] = 0
+            self._hist_whole[idx] = True
+        if getattr(self, "calc_guesses", None) is not None:
+            self._set_guesses(idx)
+
+    def record_failures(self, folder: Path | None, steps: int = 512) -> None:
+
+
+
+
+
+        self.failure_dir = folder
+        self._hist = np.zeros((self.n, steps, 2, 2, 2), np.int16)
+        self._hist_n = np.zeros(self.n, np.int64)
+        self._hist_whole = np.zeros(self.n, bool)
+        self._hist_whole[:] = self.games_finished == 0 and not self.engine_errors and not getattr(self, "_stepped", False)
+
+    def battle_record(self, i: int, errors: list[str] | None = None) -> dict:
+
+        a, b = (int(x) for x in self.pairs[i])
+        k = int(min(self._hist_n[i], self._hist.shape[1]))
+        return {"errors": errors or [], "seed": int(self.seeds[i]), "open_sheets": bool(self.open_sheets),
+                "formats": [self.formats[a], self.formats[b]], "teams": [self.reg_teams[a], self.reg_teams[b]],
+                "bring": self.bring[i].astype(int).tolist(), "actions": self._hist[i, :k].astype(int).tolist(),
+                "whole": bool(self._hist_whole[i]) and int(self._hist_n[i]) <= self._hist.shape[1],
+                "status": int(self.status[i]), "engine": getattr(ve, "__file__", "")}
+
+    def enable_calc(self) -> None:
+
+
+
+        if not hasattr(self.pool, "calc"):
+            raise RuntimeError("enable_calc: this engine build has no computed inputs (engine-catalog 779709e6 or later)")
+        from .calc_guess import guess_tables
+        self.calc_guesses = guess_tables(self.teams, self.formats)
+        for o in self.obs:
+            o.calc = np.zeros((self.n, ve.CALC_FEATURES), np.float32)
+        self.calc_seconds, self.calc_calls, self.calc_slow = 0.0, 0, 0
+        self._set_guesses(np.arange(self.n))
+
+    def _set_guesses(self, idx: np.ndarray) -> None:
+        for side in (0, 1):
+            foe = 1 - side
+            rows = [[self.calc_guesses[self.pairs[i, foe]][int(r)] for r in self.bring[i, foe]] for i in idx]
+            self.pool.set_guesses([int(i) for i in idx], side, rows)
 
     def refresh(self) -> None:
 
         for side in (0, 1):
             o = self.obs[side]
             self.pool.observe(side, o.field, o.mon_ids, o.mon_features, o.history)
+            if o.calc is not None:
+                t0 = time.perf_counter()
+                self.pool.calc(side, o.calc)
+                dt = time.perf_counter() - t0
+                self.calc_seconds += dt
+
+
+
+                if self.calc_calls > 20 and dt > max(2.0, 20 * self.calc_seconds / self.calc_calls):
+                    self.calc_slow += 1
+                    print(f"calc: slow call {dt:.1f} s (mean {self.calc_seconds / self.calc_calls:.3f} s) on side {side}", flush=True)
+                self.calc_calls += 1
         m = self.masks
         read_masks(self.pool, self.masks)
         self.pool.status(self.status)
@@ -288,16 +358,43 @@ class VecEnv:
 
 
 
+        self._stepped = True
+        if self._hist is not None:
+            at = self._hist_n
+            fits = np.flatnonzero(at < self._hist.shape[1])
+            self._hist[fits, at[fits]] = np.asarray(actions)[fits]
+            self._hist_n += 1
         self.pool.step(np.ascontiguousarray(actions, dtype=np.int32))
         self.pool.status(self.status)
         finished = self.status.copy()
-        self.engine_errors += self.pool.errors()
+        errors = self.pool.errors()
+        self.engine_errors += errors
+        if self._hist is not None and self.failure_dir is not None and (finished == -3).any():
+            self._write_failures(np.flatnonzero(finished == -3), errors)
         if on_finish is not None:
             on_finish(finished)
         done = np.flatnonzero(finished >= 0)
         self.games_finished += len(done)
         self.reset_battles(np.flatnonzero((finished >= 0) | (finished == -3)))
         return finished
+
+
+def _write_failures(self, failed: np.ndarray, errors: list[str]) -> None:
+
+
+    try:
+        self.failure_dir.mkdir(parents=True, exist_ok=True)
+        have = len(list(self.failure_dir.glob("failure_*.json")))
+        for i in failed[: max(0, 200 - have)]:
+            rec = self.battle_record(int(i), [str(e) for e in errors])
+            name = f"failure_{time.strftime('%Y%m%d-%H%M%S')}_{rec['seed']}.json"
+            (self.failure_dir / name).write_text(json.dumps(rec), encoding="utf8")
+            print(f"engine failure: battle written to {self.failure_dir / name}", flush=True)
+    except Exception as e:
+        print(f"engine failure: could not write the battle ({e!r})", flush=True)
+
+
+VecEnv._write_failures = _write_failures
 
 
 def potential(mon_features: torch.Tensor, scale: float) -> torch.Tensor:

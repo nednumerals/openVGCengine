@@ -28,6 +28,7 @@ for p in (ROOT / "trainer", ROOT / "suite", ROOT / "trainer/scripts"):
 import show_trace
 from vgc_suite.buddy import Buddy, disagreements, log_notes
 from vgc_suite.core.teams import lookup_team
+from vgc_trainer import gpu_lock
 from vgc_trainer.formats import REGULATIONS
 from vgc_trainer.showdown.agent import Agent
 from vgc_trainer.showdown.buddy_client import BuddyClient
@@ -75,6 +76,13 @@ def make_client(args):
     team_ids = [t for t in args.team.split(",") if t]
     teams = [lookup_team(t) for t in team_ids]
     agent = Agent(args.checkpoint, args.device, seed=args.seed, temperature=args.temperature, min_p=args.min_p, closer=args.closer)
+    if args.value_bring is not None:
+        on = agent.use_value_brings(args.value_bring)
+        print(f"brings: {'the value net, temperature ' + str(args.value_bring) if on else 'the preview head (this checkpoint has no value net)'}", flush=True)
+
+
+    if gpu_lock.configure(args.device):
+        print(f"GPU work serialised (device {args.device})", flush=True)
     formats = [buddy_format(f) for f in (args.formats.split(",") if args.formats else PLAYED)]
     client = BuddyClient(args.port, args.username, agent, teams[0] if teams else [], fmt=formats[0], formats=formats,
                          allow=set(args.allow.split(",")) if args.allow else None)
@@ -101,7 +109,7 @@ def make_client(args):
         client.lead_preview = client.agent.load_preview_head(args.lead_preview)
     client.reply_temps = [float(x) for x in args.reply_temps.split(",")]
     client.search_arms = [SEARCH_ARMS[a] for a in args.search_arms.split(",")]
-    client.closed_search_arms = [SEARCH_ARMS[a] for a in args.closed_search_arms.split(",")]
+    client.closed_search_arms = [SEARCH_ARMS[a] for a in args.closed_search_arms.split(",")] if args.closed_search_arms else None
     client.closed_reply_temps = [float(x) for x in args.closed_reply_temps.split(",")]
     client.lead_arms = args.lead_arms.split(",")
     client.teams = list(teams)
@@ -114,14 +122,15 @@ _COACH_LS: list = []
 async def _coach(args, agent, user: str, room: str | None = None) -> None:
 
 
+
     from vgc_suite import coach
-    from vgc_suite.core.bundle import path as pinned
     try:
         if not _COACH_LS:
-            ls = LiveSearch(agent, 8, 8, seed=0, score="value", cand_temp=2.0)
-            ls.load_reply_policy(str(pinned("reply_policy")))
-            ls.load_foe_preview(str(pinned("preview_head")))
-            _COACH_LS.append(ls)
+            def build() -> LiveSearch:
+                return LiveSearch(agent, 8, 8, seed=0, score="value", cand_temp=2.0)
+            ls = await gpu_lock.call(build)
+            if not _COACH_LS:
+                _COACH_LS.append(ls)
         await coach.watch(args.port, user, agent, _COACH_LS[0], str(args.checkpoint), room=room)
     except Exception as e:
         print(f"coach for {user} stopped ({type(e).__name__}: {e})", flush=True)
@@ -139,7 +148,11 @@ async def main(args) -> None:
     buddy = Buddy(Path(args.buddy_profiles), formats=tuple(sorted({group(f) for f in formats})), accepted=tuple(formats))
     logs = Path(args.logs) if args.logs else None
     active: set[str] = set()
-    coach_for: list[str] = []
+
+
+
+    coach_next: dict[str, str] = {}
+    coach_series: dict[str, str] = {}
     line_marks: dict[int, dict] = {}
     print(f"{args.username} on the local server (port {args.port}): {', '.join(formats)}; teams {', '.join(team_ids) or 'none (each challenger picks one)'}; "
           f"search arms {args.search_arms}, closed sheets {'searched' if client.closed_sheet_search else 'the raw policy'}, lead rule {args.lead_arms}", flush=True)
@@ -182,7 +195,7 @@ async def main(args) -> None:
                     f.write(json.dumps(record) + "\n")
             if args.post_game and result is not None and record["opponent"]:
                 try:
-                    lines = await asyncio.to_thread(disagreements, client.agent, result.raw, record["opponent"])
+                    lines = await asyncio.to_thread(gpu_lock.locked(disagreements), client.agent, result.raw, record["opponent"])
                     log_notes(Path(args.buddy_notes), battle.room, record["opponent"], lines)
                     print(f"{battle.room}: buddy notes for {record['opponent']}: {len(lines)}", flush=True)
                 except Exception as e:
@@ -195,12 +208,37 @@ async def main(args) -> None:
         finally:
             active.discard(battle.room)
 
+    async def coach_battle(battle) -> None:
+
+
+
+        for _ in range(120):
+            if battle.foe_name:
+                break
+            await asyncio.sleep(0.5)
+        foe = battle.foe_name
+        if foe in coach_next:
+            name = coach_next.pop(foe)
+            coach_series[foe] = name
+        elif foe in coach_series:
+            for _ in range(20):
+                if battle.in_series:
+                    break
+                await asyncio.sleep(0.5)
+            if not battle.in_series:
+                return
+            name = coach_series[foe]
+            print(f"coach for {name}: next game of the series ({battle.room}, game {battle.series_game or '?'})", flush=True)
+        else:
+            return
+        await _coach(args, client.agent, name, battle.room)
+
     async def battles() -> None:
         while True:
             battle = await client.new_battle.get()
             asyncio.get_running_loop().create_task(watch(battle))
-            if coach_for:
-                asyncio.get_running_loop().create_task(_coach(args, client.agent, coach_for.pop(0), battle.room))
+            if coach_next or coach_series:
+                asyncio.get_running_loop().create_task(coach_battle(battle))
 
     async def challenges() -> None:
         while True:
@@ -253,10 +291,10 @@ async def main(args) -> None:
             await client.send(f"|/utm {pack(client.team)}")
             await client.send(f"|/accept {challenger}")
             print(f"accepted a {fmt} challenge from {challenger} (team {team_id(client.team)})", flush=True)
+            coach_series.pop(to_id(challenger), None)
             if p.coach and client.agent.policy is not None:
 
-
-                coach_for.append(challenger)
+                coach_next[to_id(challenger)] = challenger
 
     await asyncio.gather(battles(), challenges())
 
@@ -283,6 +321,9 @@ def make_parser() -> argparse.ArgumentParser:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--min-p", type=float, default=0.05)
+    ap.add_argument("--value-bring", type=float, default=None, metavar="TEMP",
+                    help="pick the four by the checkpoint's bring-value net: a blind draw over its 90 outcomes at this temperature "
+                         "(the suite's pin, `suite/pins.json` bring; unset, or a checkpoint without the net: the preview head)")
     ap.add_argument("--closer", type=lambda x: None if x == "off" else float(x), default=0.9)
     ap.add_argument("--search", default="8,8", help="k,m of the live search, or off (the raw policy)")
     ap.add_argument("--cand-temp", type=float, default=2.0)
@@ -290,7 +331,7 @@ def make_parser() -> argparse.ArgumentParser:
     ap.add_argument("--search-deadline", type=float, default=None,
                     help="seconds from a request's arrival after which a search still running is dropped for the policy's choice "
                          "(default: battle.SEARCH_DEADLINE, and at most a sixth of the game clock left)")
-    ap.add_argument("--closed-search-arms", default="A", help="closed-sheet formats: arm A at reply T 1, the setting VGC13's closed-sheet search was tested with (0.593 vs raw, 10-24) and the tools' closed_searcher; the A/B/C x 1/3.42 draw was a leftover of the null 10-08 A/Bs (user 11-08)")
+    ap.add_argument("--closed-search-arms", default="", help="closed-sheet formats' arms; empty (the default since 11-12, user: the established best search in every format): the same as --search-arms. Until 11-12 arm A at reply T 1 (decisions 11-08)")
     ap.add_argument("--reply-temps", default="1")
     ap.add_argument("--closed-reply-temps", default="1")
     ap.add_argument("--lead-arms", default="v3")

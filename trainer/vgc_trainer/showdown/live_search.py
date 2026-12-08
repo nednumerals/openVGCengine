@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import json
 import random
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -20,7 +21,7 @@ import vgc_engine as ve
 
 from ..canonical import bare
 from ..env import Masks, Observation, load_teams, read_masks
-from ..formats import newest_first
+from ..formats import REGULATIONS, newest_first
 from ..model import load_weights
 from ..preview import N_OUTCOMES, outcome_probs
 from ..search import OneStepSearch, guessed_spreads
@@ -77,17 +78,163 @@ def _corpus() -> list[list[dict]]:
     return _CORPUS
 
 
+def _usage_data(fmt: str, cutoff: int) -> dict | None:
+
+    import gzip
+    try:
+        files = json.loads((USAGE / "manifest.json").read_text(encoding="utf8"))["files"]
+        entry = next(e for e in files if e["format"] == fmt and e.get("cutoff", 1630) == cutoff)
+        return json.loads(gzip.decompress((USAGE / entry["file"]).read_bytes()))["data"]
+    except (OSError, ValueError, StopIteration, KeyError):
+        return None
+
+
+SPREAD_CUTOFFS = (1760, 1630)
+SPREAD_MIN_WEIGHT = 300.0
+_PRIOR: dict[str, list[list[dict]]] = {}
+
+
+def usage_prior(fmt: str | None) -> list[list[dict]]:
+
+
+
+
+
+
+
+
+
+
+
+
+
+    from ..formats import CURRENT, base_id
+    fmt = base_id(fmt or CURRENT)
+    if fmt in _PRIOR:
+        return _PRIOR[fmt]
+    sets = _ladder_sets(fmt)
+    if not sets and fmt in REGULATIONS:
+        for prev in newest_first(REGULATIONS[:REGULATIONS.index(fmt)]):
+            sets = _ladder_sets(prev)
+            if sets:
+                sets = sets + _gen9_points({_toid(st["species"]) for st in sets})
+                break
+    _PRIOR[fmt] = [sets] if sets else []
+    return _PRIOR[fmt]
+
+
+def _toid(name: str) -> str:
+    return "".join(ch for ch in name.lower() if ch.isascii() and ch.isalnum())
+
+
+def evs_to_points(evs: list[int]) -> list[int]:
+
+
+
+    pts = [min(32, (e + 4) // 8) for e in evs]
+    left = 66 - sum(pts)
+    order = sorted((i for i in range(6) if evs[i] > 0), key=lambda i: (-evs[i], i))
+    if 0 not in order:
+        order.append(0)
+    while left > 0:
+        i = next((k for k in order if pts[k] < 32), None)
+        if i is None:
+            break
+        pts[i] += 1
+        left -= 1
+    return pts
+
+
+GEN9_USAGE = ("gen9vgc2025regi", "gen9vgc2024regg", "gen9vgc2023regd", "gen9vgc2023regc")
+
+
+def _gen9_points(skip: set[str]) -> list[dict]:
+
+
+    acc: dict[str, dict[tuple[str, tuple[int, ...]], float]] = {}
+    for f in GEN9_USAGE:
+        for species, v in (_usage_data(f, 1630) or {}).items():
+            if _toid(species) in skip:
+                continue
+            sp = {k: w for k, w in (v.get("Spreads") or {}).items() if isinstance(w, (int, float)) and w > 0}
+            tot = sum(sp.values())
+            raw = v.get("Raw count") or 0
+            if not tot or not raw:
+                continue
+            a = acc.setdefault(species, {})
+            for key, w in sp.items():
+                nature, _, stats = key.partition(":")
+                try:
+                    vals = [int(x) for x in stats.split("/")]
+                except ValueError:
+                    continue
+                if len(vals) == 6:
+                    k = (nature, tuple(evs_to_points(vals)))
+                    a[k] = a.get(k, 0.0) + raw * w / tot
+    sets = []
+    for species, a in acc.items():
+        tot = sum(a.values())
+        for (nature, vals), w in sorted(a.items(), key=lambda kv: (-kv[1], kv[0])):
+            sets.append({"species": species, "nature": nature, "evs": dict(zip(("hp", "atk", "def", "spa", "spd", "spe"), vals)), "_w": w / tot})
+    return sets
+
+
+def _ladder_sets(fmt: str) -> list[dict]:
+
+    sets: list[dict] = []
+    chosen: dict[str, int] = {}
+    for cutoff in SPREAD_CUTOFFS:
+        queues = [d for d in [_usage_data(fmt + "bo3", cutoff) or _usage_data(fmt, cutoff)] if d]
+        if not queues:
+            continue
+        shares: dict[str, dict[str, float]] = {}
+        weight: dict[str, float] = defaultdict(float)
+        for d in queues:
+            for species, v in d.items():
+                sp = {k: w for k, w in (v.get("Spreads") or {}).items() if isinstance(w, (int, float)) and w > 0}
+                tot = sum(sp.values())
+                if not tot:
+                    continue
+                weight[species] += tot / 6 / len(queues)
+                acc = shares.setdefault(species, {})
+                for k, w in sp.items():
+                    acc[k] = acc.get(k, 0.0) + w / tot / len(queues)
+        for species, acc in shares.items():
+            if species in chosen or (weight[species] < SPREAD_MIN_WEIGHT and cutoff != SPREAD_CUTOFFS[-1]):
+                continue
+            chosen[species] = cutoff
+            for key, w in sorted(acc.items(), key=lambda kv: -kv[1]):
+                nature, _, stats = key.partition(":")
+                try:
+                    vals = [int(x) for x in stats.split("/")]
+                except ValueError:
+                    continue
+                if len(vals) == 6:
+                    sets.append({"species": species, "nature": nature, "evs": dict(zip(("hp", "atk", "def", "spa", "spd", "spe"), vals)),
+                                 "_w": w})
+    return sets
+
+
+def spread_source(fmt: str | None) -> list[list[dict]]:
+
+
+
+
+    if fmt not in _SOURCE:
+        _SOURCE[fmt] = usage_prior(fmt)
+    return _SOURCE[fmt]
+
+
+_SOURCE: dict[str | None, list[list[dict]]] = {}
+
+
 def usage_corpus(fmt: str, top: int = 20, scale: int = 20) -> list[list[dict]]:
 
 
 
 
-    import gzip
-    try:
-        files = json.loads((USAGE / "manifest.json").read_text(encoding="utf8"))["files"]
-        entry = next(e for e in files if e["format"] == fmt)
-        data = json.loads(gzip.decompress((USAGE / entry["file"]).read_bytes()))["data"]
-    except (OSError, ValueError, StopIteration, KeyError):
+    data = _usage_data(fmt, 1630)
+    if data is None:
         return []
     sets = []
     for species, v in data.items():
@@ -213,7 +360,7 @@ class LiveSearch:
             rest = [i for i in range(len(foe_sheet)) if i not in seen]
             return (seen + self.rng.sample(rest, 4 - len(seen)))[:4] if len(seen) < 4 else seen[:4]
 
-        x = np.concatenate([sheet_tokens((foe_sheet * 6)[:6], fmt), sheet_tokens((my_sheet * 6)[:6], fmt, as_opponent=not t.open_sheets)])[None]
+        x = np.concatenate([sheet_tokens((foe_sheet * 6)[:6], fmt), sheet_tokens((my_sheet * 6)[:6], fmt, as_opponent=not t.open_sheets, closed=not t.open_sheets)])[None]
         net = self.foe_preview if self.foe_preview is not None and fmt is None else self.agent.preview
         with torch.no_grad():
             lead, back, _ = net(torch.from_numpy(x).to(self.agent.dev))
@@ -263,8 +410,13 @@ class LiveSearch:
         if closed:
             if not foe_world:
                 raise ValueError("closed sheets: no world for the opponent's sets")
+            if getattr(t, "sheets_declined", False) and not hasattr(ve.BattlePool, "set_closed_sheets"):
 
-            arm = {k: v for k, v in arm.items() if k not in ("opp_head", "reply_policy") and not k.startswith("rollout")}
+                raise Unsupported("an open-sheet format played closed needs the engine's closed_sheets (11-26)")
+
+
+
+            arm = {k: v for k, v in arm.items() if k != "opp_head"}
             if any((s_.get("ability") or "") == "Illusion" for s_ in foe_world):
 
                 raise Unsupported("Illusion possible in the opponent's world")
@@ -319,7 +471,7 @@ class LiveSearch:
         pol = self.agent.policy
         search = OneStepSearch(pol, env, self.agent.dev, k=arm.get("k", self.k), m=self.m, samples=arm.get("samples", 32),
                                seed=self.rng.getrandbits(62),
-                               replies=arm.get("replies") or ("self" if closed else "policy" if reply_policy is not None else "aux"),
+                               replies=arm.get("replies") or ("policy" if reply_policy is not None else "self" if closed else "aux"),
                                reply_policy=reply_policy,
                                score=arm.get("score", self.score), finish_switch=False, greedy_column=self.greedy_column,
                                cand_temp=self.cand_temp, protect_variants=self.protect_variants,
@@ -338,7 +490,7 @@ class LiveSearch:
         if key not in self._guesses:
             if len(self._guesses) > 64:
                 self._guesses.clear()
-            self._guesses[key] = guessed_spreads(env.teams, _corpus_for(t.fmt))
+            self._guesses[key] = guessed_spreads(env.teams, spread_source(t.fmt))
 
 
             for k, team in enumerate(env.teams):
@@ -440,7 +592,7 @@ class LiveSearch:
         if key not in self._guesses:
             if len(self._guesses) > 64:
                 self._guesses.clear()
-            self._guesses[key] = guessed_spreads(env.teams, _corpus_for(t.fmt))
+            self._guesses[key] = guessed_spreads(env.teams, spread_source(t.fmt))
         return env, side
 
     @staticmethod
@@ -615,6 +767,21 @@ SEARCH_ARMS = {
     "S256": {"name": "S256", "min_margin": 0.05, "reply_mode": "top", "robust": 0.25, "reply_temp": 1.0, "reply_policy": True,
              "distinct": True, "margin": 0.05, "soft_temp": 0.02, "rollouts": 8, "rollout_len": 2, "rollout_mix": 0.5,
              "rollout_dedupe": "save", "rollout_trigger": 0.15, "samples": 256},
+
+
+
+    "S256r2": {"name": "S256r2", "min_margin": 0.05, "reply_mode": "top", "robust": 0.25, "reply_temp": 1.0, "reply_policy": True,
+               "distinct": True, "margin": 0.05, "soft_temp": 0.02, "rollouts": 2, "rollout_len": 2, "rollout_mix": 0.5,
+               "rollout_dedupe": "save", "rollout_trigger": 0.15, "samples": 256},
+
+
+    "GOLD": {"name": "GOLD", "min_margin": 0.05, "reply_mode": "top", "robust": 0.25, "reply_temp": 1.0, "reply_policy": True,
+             "distinct": True, "margin": 0.05, "soft_temp": 0.02, "rollouts": 8, "rollout_len": 2, "rollout_mix": 0.5,
+             "rollout_dedupe": "save", "rollout_trigger": 0.15, "samples": 256, "k": 16, "m": 16, "seeds": 4},
+
+
+    "S256n": {"name": "S256n", "min_margin": 0.05, "reply_mode": "top", "robust": 0.25, "reply_temp": 1.0, "reply_policy": True,
+              "distinct": True, "margin": 0.05, "soft_temp": 0.02, "samples": 256},
 
 
 

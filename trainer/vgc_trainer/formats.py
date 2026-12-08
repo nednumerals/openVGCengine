@@ -14,7 +14,7 @@ import os
 
 
 
-REGULATIONS = ("gen9championsvgc2026regmc",)
+REGULATIONS = ("gen9championsvgc2026regmc", "gen9championsvgc2026regmd")
 
 STANDIN = "gen9championsvgc2026regzz"
 if os.environ.get("OPENVGC_STANDIN_REGULATION") == "1":
@@ -41,6 +41,20 @@ def is_champions(fmt: str | None) -> bool:
 def engine_format(fmt: str | None) -> str | None:
 
     return None if is_champions(fmt) else fmt
+
+
+
+
+ENGINE_CHAMPIONS = ("gen9championsvgc2026regmb",)
+
+
+def training_format(fmt: str | None) -> str | None:
+
+
+
+    if fmt is not None and base_id(fmt) in ENGINE_CHAMPIONS:
+        return base_id(fmt)
+    return engine_format(fmt)
 
 
 def newest_first(regs: tuple[str, ...] = REGULATIONS) -> tuple[str, ...]:

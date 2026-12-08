@@ -60,9 +60,114 @@ FOCUS_APP = None
 
 
 
+BROWSER_MODE = False
+APP_SEEN = time.monotonic()
+
+
+
 
 
 SHOWDOWN_URL = "http://127.0.0.1:8000" if sys.platform == "darwin" else "http://localhost:8000"
+
+
+
+
+
+
+DEV_MODELS_FILE = ROOT / "trainer/runs/dev_models.json"
+DEV_MODEL_PICK = ROOT / "trainer/runs/dev_model.json"
+
+
+def dev_models() -> list[dict]:
+    if not PRIVATE:
+        return []
+    try:
+        from vgc_suite.core.models import newest_checkpoint
+        app = f"App model ({newest_checkpoint().stem})"
+    except Exception:
+        app = "App model"
+    out = [{"key": "app", "label": app}]
+    try:
+        for m in json.loads(DEV_MODELS_FILE.read_text(encoding="utf8")):
+            if m.get("dirs"):
+                hit = _newest_ckpt(tuple(m["dirs"]))
+                if hit:
+                    out.append({**m, "path": str(hit[1]), "label": f"{m['label']} (u{hit[0]:,})"})
+            elif (ROOT / m["path"]).exists():
+                out.append(m)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return out
+
+
+_NEWEST: dict = {}
+
+
+def _newest_ckpt(dirs: tuple) -> tuple[int, Path] | None:
+
+
+
+    import glob
+    now = time.time()
+    hit = _NEWEST.get(dirs)
+    if hit and now - hit[0] < 60:
+        return hit[1]
+    best = None
+    for d in dirs:
+        pattern = d if d.startswith("//") or os.path.isabs(d) else str(ROOT / d)
+        for folder in glob.glob(pattern):
+            try:
+                for c in Path(folder).glob("ckpt_*.pt"):
+                    st = c.stat()
+                    u = int(c.stem.split("_")[1])
+                    if now - st.st_mtime > 120 and (best is None or u > best[0]):
+                        best = (u, c)
+            except (OSError, ValueError):
+                continue
+    _NEWEST[dirs] = (now, best)
+    return best
+
+
+def dev_model_key() -> str:
+    try:
+        k = json.loads(DEV_MODEL_PICK.read_text(encoding="utf8")).get("key", "app")
+    except (OSError, ValueError):
+        return "app"
+    return k if any(m["key"] == k for m in dev_models()) else "app"
+
+
+
+
+
+DEV_ARMS = [{"key": "pinned", "label": "Search: pinned (S256n)"},
+
+            {"key": "S256", "label": "Search: S256 (internal benchmark, rollouts)"}]
+DEV_ARM_PICK = ROOT / "trainer/runs/dev_arm.json"
+
+
+def dev_arms() -> list[dict]:
+    return DEV_ARMS if PRIVATE else []
+
+
+def dev_arm_key() -> str:
+    try:
+        k = json.loads(DEV_ARM_PICK.read_text(encoding="utf8")).get("key", "pinned")
+    except (OSError, ValueError):
+        return "pinned"
+    return k if any(a["key"] == k for a in dev_arms()) else "pinned"
+
+
+def apply_dev_arm() -> None:
+
+    from vgc_suite.core import bundle
+    k = dev_arm_key()
+    bundle.ARM_OVERRIDE = None if k == "pinned" or not PRIVATE else k
+
+
+def dev_model_path() -> Path | None:
+
+    k = dev_model_key()
+    return next((ROOT / m["path"] for m in dev_models() if m["key"] == k and k != "app"), None)
 
 
 def private_route(path: str) -> bool:
@@ -75,7 +180,10 @@ def private_route(path: str) -> bool:
 
 WAIT: dict[str, str] = {}
 FAST_FACTOR = 80
-LIMITS = {"search_games": 128, "search_total": 1024, "brings_games": 512, "preview_games": 256, "preview_k": 8,"validate_games": 20000, "sixth_games": 10000, "sixth_candidates": 16, "sixth_field_top": 12, "sixth_robust_top": 8, "h2h_games": 20000, "h2h_deep_games": 4000, "h2h_examples": 5, "turn1_n": 24, "playout_games": 10, "playout_series": 5}
+LIMITS = {"search_games": 128, "search_total": 4096, "brings_games": 512, "preview_games": 256, "preview_k": 8,"validate_games": 20000, "sixth_games": 10000, "sixth_candidates": 16, "sixth_field_top": 12, "sixth_robust_top": 8, "h2h_games": 20000, "h2h_deep_games": 4000, "h2h_examples": 5, "turn1_n": 24, "t1sheet_n": 64, "playout_games": 10, "playout_series": 5,
+          "tour_players": 4096, "tour_search_players": 2048,
+          "tour_events": 50, "tour_search_events": 10,
+          "topcut_teams": 64, "topcut_events": 1000, "topcut_search_events": 256}
 
 
 
@@ -88,7 +196,12 @@ class Jobs:
 
 
     def __init__(self, device: str):
+        from vgc_trainer import gpu_lock
         self.device = device
+
+
+        gpu_lock.configure(device)
+        self.crawl_device = "cpu" if device == "mps" else device
         self.jobs: dict[str, dict] = {}
         self.q: queue.Queue[str] = queue.Queue()
         self._agents: dict[str, object] = {}
@@ -111,8 +224,10 @@ class Jobs:
                 gc.collect()
                 try:
                     import torch
+                    from vgc_trainer import gpu_lock
                     from vgc_trainer.amp import free_memory
-                    free_memory()
+                    with gpu_lock.section():
+                        free_memory()
                 except Exception:
                     pass
                 print(f"{time.strftime('%H:%M:%S')} suite lock on: models dropped, GPU cache freed", flush=True)
@@ -165,7 +280,7 @@ class Jobs:
         favs = favorites()
         if fav_only or every:
             n = 1000
-        out, seen = [], set()
+        out, seen, ids = [], set(), set()
         live = [j for j in self.jobs.values() if j["tool"] == tool]
         for f in sorted(JOB_DIR.glob("*.json"), reverse=True):
             if len(out) >= n or len(seen) > 400:
@@ -182,10 +297,16 @@ class Jobs:
                 continue
             if slot is not None and is_slot_run(j) != slot:
                 continue
-            key = j["id"] if (fav_only or every) else json.dumps({k: v for k, v in (j.get("params") or {}).items()}, sort_keys=True)
-            if key in seen:
+
+
+            model = j.get("model") if PRIVATE else None
+            key = j["id"] if (fav_only or every) else json.dumps({"params": j.get("params") or {}, "model": model}, sort_keys=True)
+
+
+            if key in seen or j["id"] in ids:
                 continue
             seen.add(key)
+            ids.add(j["id"])
             teams = run_teams(tool, j.get("params") or {})
             if j.get("status") == "error" and any(not t["species"] for t in teams):
                 continue
@@ -196,7 +317,11 @@ class Jobs:
                 fld = (j.get("params") or {}).get("field", "")
                 fld = _i18n.t("bucket {name}", name=fld[7:]) if fld.startswith("bucket:") else _i18n.t("Current Metagame") if fld == "meta" \
                     else _i18n.t(fld)
-                mode = _i18n.t("Search Mode {n} a team", n=res['search']['games_per_team']) if res.get("search") else _i18n.t("quick")
+                srch = res.get("search") or {}
+
+
+                mode = _i18n.t("Search Mode") if srch.get("deep") else \
+                    _i18n.t("Search Mode {n} a team", n=srch['games_per_team']) if srch else _i18n.t("Fast Mode")
                 if res.get("sweep"):
                     best = (res.get("rows") or [{}])[0]
                     summary = f"{fld} · {mode} · " + _i18n.t("{kind}: best {label} {pct}", kind=_i18n.t("slot") if res.get('slot') else _i18n.t("sixth"),
@@ -204,18 +329,36 @@ class Jobs:
                 elif res.get("overall"):
                     summary = f"{fld} · {mode} · " + _i18n.t("{pct} vs the field", pct=f"{res['overall']['score']:.0%}")
             out.append({"id": j["id"], "created": j.get("created"), "status": j.get("status"), "params": j.get("params") or {},
-                        "teams": teams, "fav": favs.get(j["id"]), "summary": summary})
+                        "teams": teams, "fav": favs.get(j["id"]), "summary": summary, "model": model,
+
+
+                        "took": j["finished"] - j["started"] if j.get("status") == "done"
+                        and isinstance(j.get("started"), (int, float)) and isinstance(j.get("finished"), (int, float)) else None})
             if len(out) >= n:
                 break
         return out
 
     def _agent(self):
         from vgc_suite.core.models import load_agent, newest_checkpoint
-        ckpt = newest_checkpoint()
+        ckpt = dev_model_path() or newest_checkpoint()
         key = str(ckpt)
         if key not in self._agents:
             self._agents = {key: load_agent(ckpt, self.device)}
         return self._agents[key]
+
+    def _release_idle(self) -> None:
+
+
+
+        if not self.q.empty():
+            return
+        try:
+            from vgc_trainer import gpu_lock
+            from vgc_trainer.amp import free_memory
+            with gpu_lock.section():
+                free_memory()
+        except Exception:
+            pass
 
     def _work(self) -> None:
         while True:
@@ -224,17 +367,49 @@ class Jobs:
             if job.get("cancel"):
                 job.update(status="error", error="Cancelled before it started.", finished=time.time())
                 (JOB_DIR / f"{jid}.json").write_text(json.dumps(job, indent=1, default=str), encoding="utf8")
+                self._release_idle()
                 continue
             while suite_lock.state() is not None:
                 job["status"] = "queued"
                 time.sleep(10)
             job.update(status="running", started=time.time())
             self._job = job
-            from vgc_trainer.env import SHEETS_OPEN
+            from vgc_trainer.env import CALC_ON, SHEETS_OPEN
             sheets_open = _sheets_open(job["params"])
             token = SHEETS_OPEN.set(sheets_open)
+            calc_token = None
             try:
-                job["result"] = getattr(self, f"_run_{job['tool']}")(job["params"])
+                from vgc_trainer.canonical import bare
+                agent, ckpt_used = self._agent()
+                job["model"] = Path(ckpt_used).name if dev_model_key() == "app" else f"{dev_model_key()} ({Path(ckpt_used).name})"
+                if dev_arm_key() != "pinned":
+                    job["model"] += f", search {dev_arm_key()}"
+                from vgc_suite.core.bundle import live_arm
+
+
+                job["search_arm"] = live_arm()["name"]
+                calc_token = CALC_ON.set(bool(agent.policy is not None and getattr(bare(agent.policy), "needs_calc", False)))
+            except Exception:
+                pass
+            try:
+                from vgc_trainer import gpu_lock
+                import torch
+                from vgc_trainer.search import _CHUNKS, shrink_chunks
+                from vgc_trainer.amp import free_memory
+                for attempt in range(3):
+                    try:
+                        with gpu_lock.section():
+                            job["result"] = getattr(self, f"_run_{job['tool']}")(job["params"])
+                        if _CHUNKS:
+                            job["search_chunk"] = dict(_CHUNKS)
+                        break
+                    except torch.OutOfMemoryError:
+                        if attempt == 2 or not shrink_chunks():
+                            raise
+                        free_memory()
+                        job["oom_retries"] = attempt + 1
+                        job["search_chunk"] = dict(_CHUNKS)
+                        print(f"job {job['id']}: GPU out of memory - retrying with the search's batch at {_CHUNKS}", file=sys.stderr, flush=True)
                 if sheets_open and isinstance(job["result"], dict) and job["result"].get("format_name"):
                     job["result"]["format_name"] += " · open team sheets"
                 job["status"] = "error" if "error" in job["result"] else "done"
@@ -247,8 +422,11 @@ class Jobs:
                            trace=traceback.format_exc()[-3000:])
             finally:
                 SHEETS_OPEN.reset(token)
+                if calc_token is not None:
+                    CALC_ON.reset(calc_token)
             job["finished"] = time.time()
             (JOB_DIR / f"{jid}.json").write_text(json.dumps(job, indent=1, default=str), encoding="utf8")
+            self._release_idle()
 
 
 
@@ -270,7 +448,7 @@ class Jobs:
         rep = _report_of(params.get("replay", ""))
         if rep is not None:
             old = rep["job"].get("params") or {}
-            params = {**params, **{k: old[k] for k in ("side", "depth", "paste_p1", "paste_p2") if k in old}}
+            params = {**params, **{k: old[k] for k in ("side", "paste_p1", "paste_p2") if k in old}}
         log = load_replay(_replay_src(params["replay"]))
 
         from vgc_suite.core.positions import replay_regulation
@@ -316,8 +494,11 @@ class Jobs:
                             "turns": [{"turn": t["turn"], "events": t["events"], "ours": t["ours"], "theirs": t["theirs"]} for t in v["turns"]]}
         res["format"], res["format_name"] = fmt, get_format(fmt).short
 
-        from vgc_suite.core.review import TIERS, review as run_review
-        n = TIERS.get(params.get("depth") or "fast", 0)
+        from vgc_suite.core.review import SEARCHES, review as run_review
+
+
+        depth = params.get("depth")
+        n = SEARCHES if _searched(params, legacy=(depth in ("standard", "deep")) if depth else None) else 0
         if n:
             done, total = [0], len(res["turns"])
 
@@ -352,8 +533,8 @@ class Jobs:
 
         if getattr(self, "_review_ls", (None, None))[0] is not agent:
             from vgc_suite.core.bundle import path as pinned
-            from vgc_trainer.showdown.live_search import LiveSearch
-            ls = LiveSearch(agent, 8, 8, seed=0, score="value", cand_temp=2.0)
+            from vgc_suite.core.bundle import live_search
+            ls = live_search(agent, 0)
             ls.load_reply_policy(str(pinned("reply_policy")))
             ls.load_foe_preview(str(pinned("preview_head")))
             self._review_ls = (agent, ls)
@@ -369,12 +550,24 @@ class Jobs:
         agent, ckpt = self._agent()
         mine = _legal(_read(_team_src(params["mine"]), fmt, "Your team"), "Your team", fmt)
         theirs = _legal(_read(_team_src(params["theirs"]), fmt, "Their team"), "Their team", fmt)
+
+
+        searched = None
+        from vgc_suite.formats import FORMATS
+        from vgc_trainer.closed_worlds import supported
+        can_search = FORMATS[fmt].open_sheets or supported()
+        if _searched(params) and can_search:
+            from vgc_suite.core.bundle import live_arm
+            searched = live_arm("preview")
         rep = advise(agent, mine, theirs, k=_int(params, "k", 5, LIMITS["preview_k"]), games=_int(params, "games", 96, LIMITS["preview_games"]),
                      all_rows=bool(params.get("all_rows")), answers=3 if params.get("answers") else 0, progress=self._progress,
-                     fmt=engine(fmt))
+                     fmt=engine(fmt), searched=searched)
         rep["model"] = ckpt.name
         rep["format"], rep["format_name"] = fmt, get_format(fmt).short
         rep["names"] = {s: (params.get(f"name_{s}") or "").strip()[:40] or d for s, d in (("a", "Team A"), ("b", "Team B"))}
+        if _searched(params) and not can_search:
+            rep.setdefault("notes", []).append(f"{get_format(fmt).short} uses closed team sheets and this engine build can't search them, "
+                                               "so the matrix was played without search.")
         return rep
 
     def _run_turn1(self, params: dict) -> dict:
@@ -391,8 +584,10 @@ class Jobs:
         a, b = _read(_team_src(src["params"]["mine"]), fmt, "Your team"), _read(_team_src(src["params"]["theirs"]), fmt, "Their team")
         oa, ai = _turn1_bring(params, "a", r["my_options"], a)
         ob, bi = _turn1_bring(params, "b", r["their_options"], b)
-        rep = turn1_lab(a, b, oa["bring"], ob["bring"], newest_checkpoint(), n=_int(params, "n", 12, LIMITS["turn1_n"]),
-                        device=self.device, full=params.get("full") == "1", fmt=fmt)
+
+
+        rep = turn1_lab(a, b, oa["bring"], ob["bring"], (dev_model_path() or newest_checkpoint()), n=_int(params, "n", 12, LIMITS["turn1_n"]),
+                        device=self.device, full=params.get("full") == "1", fmt=fmt, progress=self._progress)
         if "error" in rep:
             return rep
         names = r.get("names") or {"a": "Team A", "b": "Team B"}
@@ -448,12 +643,14 @@ class Jobs:
                 if o.get("brings"):
                     b = checked_brings(sheet, o["id"], o["brings"])
                     g1_brings[o["id"]] = [int(i) for i in b["mine"][b[g1]["row"]]["bring"]]
-        if len(fld) > buckets.MAX_TEAMS:
-            raise BadInput(_i18n.t("At most {max_teams} teams (this field has {n}).", max_teams=buckets.MAX_TEAMS, n=len(fld)))
+        fld, _, picked = _pick_field(params, field if dd is None else "", fld, None)
+        skipped = [picked] if picked else []
+        if len(fld) > buckets.FIELD_MAX:
+            raise BadInput(_i18n.t("At most {max_teams} teams (this field has {n}).", max_teams=buckets.FIELD_MAX, n=len(fld)))
         n = _int(params, "series", 2, 3)
-        deep = params.get("raw") != "1"
-        ckpt, mine = newest_checkpoint(), _ready(team, fmt)
-        games, teams, skipped = [], [], []
+        deep = _searched(params, legacy=False if params.get("raw") == "1" else None)
+        ckpt, mine = (dev_model_path() or newest_checkpoint()), _ready(team, fmt)
+        games, teams = [], []
         total = len(fld) * n
         for k, (label, sets) in enumerate(fld):
             short = label.split(" (")[0]
@@ -493,6 +690,184 @@ class Jobs:
                 "series_won": sum(t["won"] for t in teams), "series_played": sum(len(t["series"]) for t in teams),
                 "ids": {"a": "your team", "b": "the field team"}, "format": fmt, "format_name": get_format(fmt).short}
 
+    def _run_tournament(self, params: dict) -> dict:
+
+
+
+
+        import torch
+        from vgc_suite.core import buckets
+        from vgc_suite.core.models import newest_checkpoint
+        from vgc_suite.core.teams import legal
+        from vgc_suite.core.tournament import Pool, SelfPlayRunner, Tournament
+        from vgc_suite.core.validator import _ready
+        from vgc_suite.formats import engine, get as get_format
+        name = params.get("bucket", "")
+        if name not in buckets.names():
+            raise BadInput(_i18n.t("unknown field"))
+        fmt = buckets.format_of(name)
+
+        deep = _searched(params, legacy=(params.get("mode") == "search") if "mode" in params else None)
+
+
+
+
+
+        players = _int(params, "players", 512, LIMITS["tour_search_players" if deep else "tour_players"])
+        events = _int(params, "events", 1, LIMITS["tour_search_events" if deep else "tour_events"])
+        seed = _int(params, "seed", int(time.time()) % 100000, 10**9)
+
+        drop = {"0": None, "3": 3, "4": 4}.get(str(params.get("drop", "")), 3 if deep else 4)
+        if players < 4:
+            raise BadInput(_i18n.t("At least 4 players (the smallest official event)."))
+        labels, teams, weights, skipped = [], [], [], []
+        for label, sets, w in buckets.teams(name):
+            try:
+                legal(sets, fmt)
+                teams.append(_ready(sets, fmt))
+            except ValueError as e:
+                skipped.append(f"{label}: {e}")
+                continue
+            labels.append(label)
+            weights.append(w)
+        if not teams:
+            raise BadInput(_i18n.t("No team of this bucket can be played."))
+        ckpt = (dev_model_path() or newest_checkpoint())
+        where = {"label": "", "k": 0, "total": 1, "e": 0}
+
+        def round_prog(label, k, total):
+            where.update(label=label, k=k, total=total)
+
+        def series_prog(label, done, m, _elapsed):
+            ev = _i18n.t("Event {k} of {n}", k=where["e"] + 1, n=events) + " · " if events > 1 else ""
+            self._progress(ev + _i18n.t("{round} ({k} of {n}) · series decided: {done} of {m}", round=_tour_round(label), k=where["k"],
+                                        n=where["total"], done=done, m=m),
+                           where["e"] * where["total"] + where["k"] - 1 + done / max(m, 1), events * where["total"], "rounds")
+        runner = SelfPlayRunner(teams, ckpt, torch.device(self.device), seed=seed, fmt=engine(fmt), progress=series_prog, deep=deep)
+        agg: dict[int, dict] = {}
+        event_list: list[dict] = []
+        ROUNDS_KEPT = 5
+        pool = Pool(len(teams))
+        for e in range(events):
+            where["e"] = e
+            t = Tournament(weights, players=players, seed=seed + e, drop_losses=drop)
+            t.run(runner, progress=round_prog)
+            got = t.report(labels)
+            pool.add(t)
+            if e == 0:
+                rep = dict(got)
+            if e >= ROUNDS_KEPT:
+                got["rounds"] = []
+            event_list.append(got)
+            for row in got["teams"]:
+                a = agg.setdefault(row["team"], {"team": row["team"], "label": row["label"], "players": 0, "phase2": 0, "cut": 0,
+                                                 "titles": 0, "finals": 0, "sw": 0, "sl": 0})
+                a["players"] += row["players"]
+                a["phase2"] += row["phase2"]
+                a["cut"] += row["cut"]
+            for x in got["top_cut"]:
+                agg[x["team"]]["finals"] += x["finish"] in (1, 2)
+            if got["winner"]:
+                agg[got["winner"]["team"]]["titles"] += 1
+            for pl in t.players:
+                agg[pl.team]["sw"] += pl.wins - pl.byes
+                agg[pl.team]["sl"] += pl.losses
+        for a in agg.values():
+            a["swiss_wr"] = round(a["sw"] / (a["sw"] + a["sl"]), 4) if a["sw"] + a["sl"] else None
+        rep["events"] = events
+        rep["pooled"] = sorted(agg.values(), key=lambda a: -a["players"])
+        rep["pool"] = pool.report(labels)
+        rep["event_list"] = event_list
+        rep.update(labels=labels, species=[[s["species"] for s in x] for x in teams], skipped=skipped, bucket=name, seed=seed,
+                   mode="search" if deep else "quick", model=ckpt.name, games=runner.games, format=fmt, format_name=get_format(fmt).short)
+        return rep
+
+    def _run_topcut(self, params: dict) -> dict:
+
+
+
+        import torch
+        from vgc_suite.core import buckets, topcut
+        from vgc_suite.core.models import newest_checkpoint
+        from vgc_suite.core.teams import legal
+        from vgc_suite.core.tournament import SelfPlayRunner
+        from vgc_suite.core.validator import _ready
+        from vgc_suite.formats import engine, get as get_format
+        name = params.get("bucket", "")
+        if name not in buckets.names():
+            raise BadInput(_i18n.t("unknown field"))
+        fmt = buckets.format_of(name)
+        deep = _searched(params)
+        events = _int(params, "events", 64, LIMITS["topcut_search_events" if deep else "topcut_events"])
+        seed = _int(params, "seed", int(time.time()) % 100000, 10**9)
+        fixed = params.get("fixed") == "1"
+        labels, teams, skipped, ranks = [], [], [], []
+        for k, (label, sets, _w) in enumerate(buckets.teams(name)):
+            try:
+                legal(sets, fmt)
+                teams.append(_ready(sets, fmt))
+            except ValueError as e:
+                skipped.append(f"{label}: {e}")
+                continue
+            labels.append(label)
+
+
+            v = str(params.get(f"rank_{k}", "")).strip()
+            ranks.append((int(v) if v.isdigit() and int(v) > 0 else k + 1, k))
+        if fixed:
+            order = sorted(range(len(teams)), key=lambda i: ranks[i])
+            teams, labels = [teams[i] for i in order], [labels[i] for i in order]
+        if len(teams) < 2:
+            raise BadInput(_i18n.t("A top cut needs at least 2 teams that can be played."))
+        if len(teams) > LIMITS["topcut_teams"]:
+            raise BadInput(_i18n.t("A top cut holds up to {n} teams; this bucket has {m}.", n=LIMITS["topcut_teams"], m=len(teams)))
+        ckpt = (dev_model_path() or newest_checkpoint())
+        where = {"k": 0, "total": 1}
+
+        def round_prog(_label, k, total):
+            where.update(k=k, total=total)
+
+        def series_prog(label, done, m, _elapsed):
+            self._progress(_i18n.t("{round} ({k} of {n}) · series decided: {done} of {m}", round=_tour_round(label), k=where["k"],
+                                   n=where["total"], done=done, m=m), where["k"] - 1 + done / max(m, 1), where["total"], "rounds")
+        runner = SelfPlayRunner(teams, ckpt, torch.device(self.device), seed=seed, fmt=engine(fmt), progress=series_prog, deep=deep)
+        raw = topcut.run_events(len(teams), events, runner, seed=seed, fixed=fixed, progress=round_prog)
+        rep = topcut.report(raw, labels, seed=seed)
+        rep.update(species=[[s["species"] for s in teams[t]] for t in rep["order"]], skipped=skipped, bucket=name, seed=seed,
+                   mode="search" if deep else "quick", model=ckpt.name, games=runner.games, format=fmt, format_name=get_format(fmt).short)
+        if fixed:
+            rep["seeds"] = [t + 1 for t in rep["order"]]
+        return rep
+
+    def _run_spreads(self, params: dict) -> dict:
+
+
+
+        from vgc_suite.core import buckets, spreadopt
+        from vgc_suite.core.validator import field_weights, load_field
+        from vgc_suite.formats import get as get_format, tool_format
+        try:
+            fmt = tool_format(params.get("format"))
+        except ValueError as e:
+            raise BadInput(str(e)) from None
+        team = _read(_team_src(params["team"]), fmt, "Your team")
+        field = params.get("field", "meta")
+        if field != "meta" and not (field.startswith("bucket:") and field[7:] in buckets.names()):
+            raise BadInput(_i18n.t("unknown field"))
+        try:
+            fld = load_field(field, fmt)
+        except ValueError as e:
+            raise BadInput(str(e)) from None
+        weights = field_weights(field)
+        fld, weights, picked = _pick_field(params, field, fld, weights)
+
+        def prog(k, n, species):
+            self._progress(_i18n.t("Calculating {species} ({k} of {n})", species=species, k=k + 1, n=n), k, n, "mons")
+        rep = spreadopt.tune_team(team, fld, weights, fmt, log=lambda *_: None, progress=prog)
+        rep.update(field=field, field_label=field[7:] if field.startswith("bucket:") else _i18n.t("Current Metagame"), picked=picked,
+                   format_name=get_format(fmt).short, species=[s["species"] for s in team])
+        return rep
+
     def _run_playout(self, params: dict) -> dict:
 
 
@@ -514,9 +889,9 @@ class Jobs:
 
             from vgc_suite.core.h2h_examples import game_summary, play_examples
             bo3 = params.get("bo3") == "1"
-            deep = params.get("raw") != "1"
+            deep = _searched(params, legacy=False if params.get("raw") == "1" else None)
             n = _int(params, "n", 2 if bo3 else 4, LIMITS["playout_series" if bo3 else "playout_games"])
-            games = play_examples(a, b, newest_checkpoint(), n, deep=deep, device=self.device, seed=int(time.time()) % 100000, bo3=bo3,
+            games = play_examples(a, b, (dev_model_path() or newest_checkpoint()), n, deep=deep, device=self.device, seed=int(time.time()) % 100000, bo3=bo3,
                                   progress=self._progress, fmt=fmt)
             if games and all("error" in g for g in games):
                 return {"error": games[0]["error"]}
@@ -541,9 +916,9 @@ class Jobs:
         fb = _forced_turn1(params, "b", names_b, ob["bring"], [names_a[i] for i in oa["bring"][:2]])
         fa = _with_turn2(params, "a", names_a, oa["bring"], fa)
         fb = _with_turn2(params, "b", names_b, ob["bring"], fb)
-        rep = turn1_lab(a, b, oa["bring"], ob["bring"], newest_checkpoint(), n=_int(params, "n", 8, LIMITS["turn1_n"]),
+        rep = turn1_lab(a, b, oa["bring"], ob["bring"], (dev_model_path() or newest_checkpoint()), n=_int(params, "n", 8, LIMITS["turn1_n"]),
                         device=self.device, full=params.get("full") == "1", force_a=fa, force_b=fb,
-                        policy_a=params.get("pa") == "1", policy_b=params.get("pb") == "1", fmt=fmt)
+                        policy_a=params.get("pa") == "1", policy_b=params.get("pb") == "1", fmt=fmt, progress=self._progress)
         if "error" in rep:
             return rep
         names = {s: (params.get(f"name_{s}") or "").strip()[:40] or d for s, d in (("a", "Team A"), ("b", "Team B"))}
@@ -596,26 +971,46 @@ class Jobs:
         legacy = "fast" not in params and ("search" in params or "games" in params)
         per_team = _int(params, "search_games", 48, LIMITS["search_games"])
         per_team = max(8, per_team + per_team % 2)
+
+
+
         tier = params.get("tier")
-        fast = tier == "fast" or params.get("fast") == "1" or (legacy and params.get("search") != "1")
-        deep = tier == "deep"
+        legacy_flag = (tier in ("search", "deep")) if tier else (params.get("fast") != "1") if "fast" in params else \
+            (params.get("search") == "1") if legacy else None
+        searched = _searched(params, legacy=legacy_flag)
         from vgc_trainer.closed_worlds import supported
-        search_games = 0 if fast or (closed and not supported()) else per_team
+        if searched and closed and not supported():
+            searched = False
+        fast = not searched
+        slot_lab = params.get("lab") == "slot"
+
+
+        full_six = not slot_lab and len(team) == 6 and not (params.get("replace") or "").strip()
+
+
+
+        mixed = fast and not legacy and str(self.device) != "cpu" and full_six
+        if mixed:
+            searched, fast = True, False
+        deep = searched and not mixed and full_six
+        search_games = per_team if searched else 0
 
         quick_games = _int(params, "games", 4000, LIMITS["validate_games"]) if legacy else \
             FAST_FACTOR * min(per_team * len(fld), LIMITS["search_total"])
-        with_brings = legacy and params.get("brings") == "1"
-        slot_lab = params.get("lab") == "slot"
+
+
+        with_brings = (legacy and params.get("brings") == "1") or mixed
         if len(team) == 5 and not slot_lab and not legacy:
             raise BadInput(_i18n.t("Five Pokémon: find the sixth under Team Lab → Change a slot."))
         if slot_lab and len(team) == 6 and not (params.get("replace") or "").strip():
             raise BadInput(_i18n.t("Name the Pokémon to replace - or give five to find a sixth."))
-        if len(fld) > buckets.MAX_TEAMS:
-            raise BadInput(_i18n.t("Team Lab plays at most {max_teams} teams, and this field has {n}: pick a bucket (the Buckets page makes one).", max_teams=buckets.MAX_TEAMS, n=len(fld)))
-        if deep and (len(team) != 6 or slot_lab):
-            raise BadInput(_i18n.t("Deep Mode is for a full team of six in the Deep Dive."))
-        if deep and not search_games:
-            raise BadInput(_i18n.t("Deep Mode needs the search, and this format's closed team sheets can't be searched on this engine build."))
+        fld, weights, picked = _pick_field(params, field, fld, weights)
+        if picked:
+            legal_notes.append(picked)
+        if len(fld) > buckets.FIELD_MAX:
+            raise BadInput(_i18n.t("Team Lab plays at most {max_teams} teams, and this field has {n}: pick a bucket (the Buckets page makes one).", max_teams=buckets.FIELD_MAX, n=len(fld)))
+        if mixed:
+            search_games = min(search_games, max(8, LIMITS["search_total"] // len(fld) // 2 * 2))
         if search_games * len(fld) > LIMITS["search_total"] and not deep:
             raise BadInput(_i18n.t("Search Mode plays at most {search_total} games at once: {search_games} a team x {n} teams is {value} - use {value2} or fewer a team.", search_total=LIMITS['search_total'], search_games=search_games, n=len(fld), value=search_games * len(fld), value2=LIMITS['search_total'] // len(fld)))
         if closed:
@@ -641,13 +1036,15 @@ class Jobs:
         tag = lambda who: (lambda m, d=None, t=None, ph=None: self._progress(f"{who}{m}", d, t, f"{who}{ph}")) if ref_src \
             else self._progress
         fname = f"bucket {field[7:]}" if field.startswith("bucket:") else "Current Metagame" if field == "meta" else None
+        from vgc_suite.core.bundle import live_arm
         run_deep_ = lambda t, tid, who="": __import__("vgc_suite.core.deep", fromlist=["run_deep"]).run_deep(
-            t, fld, self._agent()[0], Path(ckpt).name, team_id=tid, weights=weights, field_name=fname, progress=tag(who), fmt=efmt)
+            t, fld, self._agent()[0], Path(ckpt).name, team_id=tid, weights=weights, field_name=fname, progress=tag(who), fmt=efmt,
+            arm=live_arm("validate"))
         run = run_deep_ if deep else lambda t, tid, who="": run_validation(
             t, fld, ckpt, games=quick_games, dev=torch.device(self.device), team_id=tid,
             weights=weights, field_name=f"bucket {field[7:]}" if field.startswith("bucket:") else "Current Metagame" if field == "meta" else None,
             brings_agent=self._agent()[0] if with_brings else None,
-            brings_games=_int(params, "brings_games", 256, LIMITS["brings_games"]), progress=tag(who), search_games=search_games, fmt=efmt)
+            brings_games=_int(params, "brings_games", 256 if legacy else 96, LIMITS["brings_games"]), progress=tag(who), search_games=search_games, fmt=efmt)
         ref = None
         if ref_src:
             ref = _read(_team_src(ref_src), fmt, "The reference team")
@@ -676,6 +1073,13 @@ class Jobs:
                                       dev=torch.device(self.device), fmt=efmt)
             except Exception as e:
                 res["luck_error"] = f"{type(e).__name__}: {e}"
+        if deep and any(o.get("brings") for o in res.get("opponents") or []):
+
+
+            try:
+                res["t1"] = self._t1_rows({"tool": "validate", "params": params, "result": res})
+            except Exception as e:
+                res["t1_error"] = f"{type(e).__name__}: {e}"
         return res
 
     def _run_mxcheck(self, params: dict) -> dict:
@@ -720,12 +1124,12 @@ class Jobs:
         if not cells:
             return {"dd": dd["id"], "opp": opp, "species": row["species"], "team": dd["result"]["team"]["species"], "games": 0,
                     "cells": [], "both_adapt": None, "model": dd["result"].get("model"), "gaps": gaps,
-                    "note": _i18n.t("Nothing left to search: every cell the quick references rest on is searched.")}
+                    "note": _i18n.t("Nothing left to search: every cell the fast references rest on is searched.")}
         games = _int(params, "games", 64, 128)
         agent = self._agent()[0]
         vals = play_cells(agent, mine, theirs, [(b["mine"][i]["bring"], b["theirs"][j]["bring"]) for i, j in cells], games,
                           7100 if params.get("fresh") != "1" else 7100 + int(time.time()) % 100000,
-                          search=lambda env, seed: make_searcher(agent, env, agent.dev, seed),
+                          search=lambda env, seed: make_searcher(agent, env, agent.dev, seed, tool="validate"),
                           progress=lambda d, t: self._progress(_i18n.t("Searched games: {done} of {total}", done=d, total=t),
                                                                d, t, "search"), fmt=engine(fmt))
         got = {c: float(v) for c, v in zip(cells, vals)}
@@ -739,6 +1143,50 @@ class Jobs:
                                "theirs": [b["theirs"][j]["lead"] + b["theirs"][j]["back"] for j in cols]}}
         return {"dd": dd["id"], "opp": opp, "species": row["species"], "team": dd["result"]["team"]["species"], "games": games,
                 "cells": out, "both_adapt": both, "model": dd["result"].get("model"), "gaps": gaps}
+
+    def _run_t1sheet(self, params: dict) -> dict:
+
+        dd_id = params.get("dd", "")
+        dd = self.get(dd_id)
+        if not dd or not [o for o in ((dd.get("result") or {}).get("opponents") or []) if o.get("brings")]:
+            raise BadInput(_i18n.t("That Deep Dive run has no bring matrices to play turn 1 from."))
+        return {"dd": dd_id, **self._t1_rows(dd, _int(params, "n", 32, LIMITS["t1sheet_n"]))}
+
+    def _t1_rows(self, dd: dict, n: int = 32) -> dict:
+
+
+
+
+
+        from vgc_suite.core.bundle import live_arm
+        from vgc_suite.core.turn1_engine import turn1_engine
+        from vgc_suite.formats import engine, tool_format
+        res = dd.get("result") or {}
+        opps = [o for o in res.get("opponents") or [] if o.get("brings")]
+        fmt = tool_format((dd.get("params") or {}).get("format"))
+        agent, _ = self._agent()
+        arm = live_arm("turn1")
+        rows = []
+        for k, o in enumerate(opps):
+            self._progress(_i18n.t("turn 1 vs {team}", team=o["id"].split(" (")[0]), k, len(opps), "t1")
+            b = checked_brings(dd.get("id"), o["id"], o["brings"]) if dd.get("id") else o["brings"]
+            mine, theirs = b["mine"][b["recommended"]["row"]], their_recommended(b)
+            pair = _deepdive_matchup(dd, o["id"], "")
+            row = {"opp": o["id"], "species": o.get("species"), "mine": mine, "theirs": theirs}
+            if not pair:
+                rows.append({**row, "error": "team not available"})
+                continue
+            try:
+                a = _read(_team_src(pair[0]), fmt, "your team")
+                t = _read(_team_src(pair[1]), fmt, o["id"])
+                rep = turn1_engine(agent, a, t, mine["bring"], theirs["bring"], games=n, seed=k * 101 + 7, fmt=engine(fmt), arm=arm)
+            except Exception as e:
+                rows.append({**row, "error": f"{type(e).__name__}: {str(e)[:80]}"})
+                continue
+            rows.append({**row, "n": rep["n"], "a": rep["a"][:3], "b": rep["b"][:3], "a_first": rep["a_first"],
+                         "a_kos": rep["a_kos"][:3], "b_kos": rep["b_kos"][:3]})
+        self._progress(_i18n.t("done"), len(opps), len(opps), "t1")
+        return {"n": n, "rows": rows, "model": res.get("model"), "arm": arm["name"]}
 
     def _run_mxsearch(self, params: dict) -> dict:
 
@@ -877,15 +1325,25 @@ class Jobs:
         a, b = _team_src(params["a"]), _team_src(params["b"])
         temp = 3.0 if params.get("vary") == "3" else 1.0
 
-        deep = params.get("deep") == "1" or (not params.get("_checks") and ENV.globals["gpu"]["on"])
+        deep = _searched(params)
 
-        matrix = params.get("matrix") == "1" or (not params.get("_checks") and ENV.globals["gpu"]["on"])
-        games = max(200, _int(params, "games", 400 if deep else 4000, LIMITS["h2h_deep_games"] if deep else LIMITS["h2h_games"]))
+
+
+
+        matrix = (deep or str(self.device) != "cpu") and params.get("matrix") != "0"
+        games = max(200, _int(params, "games", 800 if deep else 4000, LIMITS["h2h_deep_games"] if deep else LIMITS["h2h_games"]))
         ta, tb = _legal(_read(a, fmt, "Team A"), "Team A", fmt), _legal(_read(b, fmt, "Team B"), "Team B", fmt)
-        rep = run_h2h(ta, tb, ckpt, games=games, deep=deep, fmt=fmt,
+
+        matrix_arm = None
+        if deep:
+            from vgc_suite.core.bundle import live_arm
+            matrix_arm = live_arm("h2h")
+        rep = run_h2h(ta, tb, ckpt, games=games, deep=deep, fmt=fmt, matrix_arm=matrix_arm,
                       examples=min(_int(params, "examples", 0, LIMITS["h2h_examples"]), LIMITS["h2h_examples"]) if params.get("examples", "0") != "0" else 0,
                       dev=torch.device(self.device), agent=agent if matrix else None,
-                      ids=(a if "\n" not in a else "Team A", b if "\n" not in b else "Team B"),
+
+                      ids=tuple((params.get(f"name_{s}") or "").strip()[:40] or (t if "\n" not in t else d)
+                                for s, t, d in (("a", a, "Team A"), ("b", b, "Team B"))),
                       bring_temp=temp, bo3=params.get("bo3") == "1", progress=self._progress)
         if params.get("luck") == "1" and "error" not in rep:
             from vgc_suite.core.entropy import matchup
@@ -895,6 +1353,19 @@ class Jobs:
             except Exception as e:
                 rep["luck_error"] = f"{type(e).__name__}: {e}"
         return rep
+
+
+def _searched(params: dict, legacy: bool | None = None) -> bool:
+
+
+
+
+
+    if params.get("deep") in ("1", "0"):
+        return params["deep"] == "1"
+    if legacy is not None:
+        return legacy
+    return not params.get("_checks") and ENV.globals["gpu"]["on"]
 
 
 class BadInput(ValueError):
@@ -1206,6 +1677,29 @@ def mxsearches() -> dict[tuple[str, str], dict]:
     return out
 
 
+def t1sheet_for(dd_id: str) -> dict | None:
+
+
+    best = None
+    for f in JOB_DIR.glob("*.json"):
+        try:
+            text = f.read_text(encoding="utf8")
+        except OSError:
+            continue
+        if '"t1sheet"' not in text or dd_id not in text:
+            continue
+        try:
+            j = json.loads(text)
+        except ValueError:
+            continue
+        if j.get("tool") != "t1sheet" or (j.get("params") or {}).get("dd") != dd_id or j.get("status") not in ("done", "queued", "running"):
+            continue
+        if best is None or (j["status"] == "done") > (best["status"] == "done") or (
+                (j["status"] == "done") == (best["status"] == "done") and j["id"] > best["id"]):
+            best = {"id": j["id"], "status": j["status"], "result": j.get("result") if j["status"] == "done" else None}
+    return best
+
+
 _PASTES: dict[str, str | None] = {}
 
 
@@ -1254,6 +1748,30 @@ def dd_team_paste(job: dict | None, opp: str) -> str | None:
 
     pair = _deepdive_matchup(job, opp)
     return team_paste(pair[1]) if pair else None
+
+
+def _pick_field(params: dict, field: str, fld: list, weights: list[float] | None) -> tuple[list, list[float] | None, str | None]:
+
+
+
+    from vgc_suite.core.buckets import FIELD_MAX
+    if not field.startswith("bucket:"):
+        return fld, weights, None
+    raw = [x for x in (params.get("pick") or "").split(",") if x.strip().isdigit()]
+    note = None
+    if raw:
+        idx = sorted({int(x) for x in raw if int(x) < len(fld)})
+        if not idx:
+            raise BadInput(_i18n.t("Tick at least one team of the bucket."))
+        if len(idx) < len(fld):
+            note = _i18n.t("{k} of the bucket's {n} teams, as ticked.", k=len(idx), n=len(fld))
+    elif len(fld) > FIELD_MAX:
+        w = weights or [1.0] * len(fld)
+        idx = sorted(sorted(range(len(fld)), key=lambda i: (-w[i], i))[:FIELD_MAX])
+        note = _i18n.t("The bucket has {n} teams: its {k} heaviest played (tick others on the form).", n=len(fld), k=FIELD_MAX)
+    else:
+        return fld, weights, None
+    return [fld[i] for i in idx], ([weights[i] for i in idx] if weights else None), note
 
 
 def _with_notes(res: dict, notes: list[str]) -> dict:
@@ -1307,21 +1825,47 @@ def _playout_brings(job: dict | None, opp: str, cell_row: str = "", cell_col: st
             **{f"b{k + 1}": str(i) for k, i in enumerate(theirs)}}
 
 
+
+
+TEAM_PARAMS = ("mine", "theirs", "a", "b", "team", "reference", "paste_p1", "paste_p2")
+
+
+def _paste_links(params: dict) -> dict:
+
+
+    from vgc_suite.core.buckets import PASTE_RE
+    for k in TEAM_PARAMS:
+        m = PASTE_RE.fullmatch((params.get(k) or "").strip())
+        if not m:
+            continue
+        try:
+            from vgc_suite.buddy import _fetch_paste
+            text = _fetch_paste(m.group(1)).replace("\r", "").strip()
+        except Exception:
+            continue
+        if "\n" in text:
+            params[k] = text + "\n"
+    return params
+
+
 def _team_src(text: str) -> str:
     text = text.strip()
     if "\n" in text:
         return text
+    if re.match(r"https?://", text):
+        from vgc_suite.core.buckets import PASTE_RE
+        raise BadInput(_i18n.t("That pokepast.es link couldn't be read (is this PC online, and is the paste still there?). Paste the team's export instead.")
+                       if PASTE_RE.fullmatch(text) else _i18n.t("Only pokepast.es links can be read. Paste the team's Showdown export instead."))
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}", text) or Path(text).exists():
-        raise BadInput(_i18n.t("Paste a Showdown team export, or give a team id from the library (e.g. BR-111).") if _has_library()
-                       else _i18n.t("Paste a Showdown team export."))
+        raise BadInput(_i18n.t("Paste a Showdown team export or a pokepast.es link."))
     return text
 
 
 
 TEAM_FIELDS = {"preview": [("A", "mine"), ("B", "theirs")], "h2h": [("A", "a"), ("B", "b")], "playout": [("A", "a"), ("B", "b")],
                "validate": [("team", "team"), ("reference", "reference")], "fieldplay": [("team", "team")],
-               "analyze": [("P1", "paste_p1"), ("P2", "paste_p2")]}
-SWAP = {"preview": [("mine", "theirs"), ("name_a", "name_b")], "h2h": [("a", "b")],
+               "analyze": [("P1", "paste_p1"), ("P2", "paste_p2")], "spreads": [("team", "team")]}
+SWAP = {"preview": [("mine", "theirs"), ("name_a", "name_b")], "h2h": [("a", "b"), ("name_a", "name_b")],
         "playout": [("a", "b"), ("name_a", "name_b"), ("a1", "b1"), ("a2", "b2"), ("a3", "b3"), ("a4", "b4")]}
 _SPECIES: dict[str, list[str]] = {}
 
@@ -1334,7 +1878,14 @@ def team_species(text: str) -> list[str]:
         return []
     if text not in _SPECIES:
         sp = []
-        if "\n" in text:
+        if "\n" in text and _i18n.is_japanese(text):
+
+
+            try:
+                sp = [x["species"] for x in _i18n.parse_ja(text)]
+            except BaseException:
+                sp = []
+        elif "\n" in text:
             for block in re.split(r"\n\s*\n", text.replace("\r", "")):
                 line = block.strip().split("\n")[0] if block.strip() else ""
                 head = line.split("@")[0].strip()
@@ -1358,9 +1909,26 @@ def run_teams(tool: str, params: dict) -> list[dict]:
     for label, key in TEAM_FIELDS.get(tool, []):
         v = (params.get(key) or "").strip()
         if v:
-            out.append({"label": params.get({"mine": "name_a", "theirs": "name_b"}.get(key, ""), "") or label,
+            out.append({"label": params.get({"mine": "name_a", "theirs": "name_b", "a": "name_a", "b": "name_b"}.get(key, ""), "") or label,
                         "species": team_species(v), "id": None if "\n" in v else v})
     return out
+
+
+def rename_run(job: dict, name_a: str, name_b: str) -> None:
+
+
+
+    p = job.setdefault("params", {})
+    r = job.get("result") if isinstance(job.get("result"), dict) else {}
+    for s, raw, d in (("a", name_a, "Team A"), ("b", name_b, "Team B")):
+        nm = (raw or "").strip()[:40]
+        p[f"name_{s}"] = nm
+        t = (p.get(s) or "").strip() if job.get("tool") == "h2h" else ""
+        shown = nm or (t if t and "\n" not in t else d)
+        for key in ("ids", "names"):
+            if isinstance(r.get(key), dict) and s in r[key]:
+                r[key][s] = shown
+    (JOB_DIR / f"{job['id']}.json").write_text(json.dumps(job, indent=1, default=str), encoding="utf8")
 
 
 def _forced_turn1(params: dict, side: str, names: list[str], bring: list[int], foe_leads: list[str]):
@@ -1654,11 +2222,19 @@ def status_page(rep_h: float = 6) -> dict:
     old = [f"VGC{n}" for n in range(13, 20)]
     sv = ["SV regc", "SV regd", "SV regg", "SV regi"]
     start_u = 217250
-    gauntlet_chart = line_chart(
-        [("Reg M-C vs the baseline", "#7c5f4a", [(r["update"], (r["rows"].get("M-C", {}).get("mx1") or {}).get("elo")) for r in reads]),
-         ("VGC13-19 vs box start (mean)", "#aadc26", [(start_u, 0)] + [(r["update"], mean_elo(r, old, "start")) for r in reads]),
-         ("SV Reg C/D/G/I vs box start (mean)", "#5aa9e6", [(start_u, 0)] + [(r["update"], mean_elo(r, sv, "start")) for r in reads])],
-        [(start_u, "217k")] + [(r["update"], f"{r['update'] / 1000:.1f}k") for r in reads]) if reads else None
+    if reads and reads[-1].get("ref_name"):
+        rest = [k for k in reads[-1]["rows"] if k != "M-C" and not k.startswith("MD ")]
+        gauntlet_chart = line_chart(
+            [("Reg M-C vs the app's model", "#7c5f4a", [(r["update"], (r["rows"].get("M-C", {}).get("bot") or {}).get("elo")) for r in reads]),
+             (f"Reg M-C vs {reads[-1]['ref_name']}", "#aadc26", [(r["update"], (r["rows"].get("M-C", {}).get("ref") or {}).get("elo")) for r in reads]),
+             ("Other formats vs the app's model (mean)", "#5aa9e6", [(r["update"], mean_elo(r, rest, "bot")) for r in reads])],
+            [(r["update"], f"{r['update'] / 1000:.2f}k") for r in reads])
+    else:
+        gauntlet_chart = line_chart(
+            [("Reg M-C vs the baseline", "#7c5f4a", [(r["update"], (r["rows"].get("M-C", {}).get("mx1") or {}).get("elo")) for r in reads]),
+             ("VGC13-19 vs box start (mean)", "#aadc26", [(start_u, 0)] + [(r["update"], mean_elo(r, old, "start")) for r in reads]),
+             ("SV Reg C/D/G/I vs box start (mean)", "#5aa9e6", [(start_u, 0)] + [(r["update"], mean_elo(r, sv, "start")) for r in reads])],
+            [(start_u, "217k")] + [(r["update"], f"{r['update'] / 1000:.1f}k") for r in reads]) if reads else None
     from vgc_suite.status import team_tables
 
     rotation, rotated_out = team_tables(d)
@@ -1694,6 +2270,17 @@ ENV.filters["prob"] = lambda v: "-" if v is None else ("<1%" if v < 0.005 else f
 ENV.filters["tier_class"] = tier_class
 
 
+def _took(s: float) -> str:
+
+    s = max(0, round(s))
+    h, m, sec = s // 3600, s // 60 % 60, s % 60
+    return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
+
+
+ENV.filters["took"] = _took
+ENV.globals["show_took"] = True
+
+
 def their_tags(b: dict) -> dict:
 
 
@@ -1711,6 +2298,7 @@ from vgc_suite import formats as _formats
 ENV.globals["tool_formats"] = [(f, _formats.FORMATS[f].short) for f in _formats.IN_TOOLS]
 ENV.globals["format_short"] = {k: f.short for k, f in _formats.FORMATS.items()}
 ENV.globals["current_format"] = _formats.CURRENT
+ENV.globals["meta_format"] = _formats.MC
 
 
 from vgc_trainer import i18n as _i18n
@@ -1738,9 +2326,13 @@ def _tpl_t(text, **slots):
 
 ENV.globals["_"] = _tpl_t
 
-EXTRA_TITLES = {"muselfplay": "Matchup self-play", "mxcheck": "Matrix checked with search", "mxsearch": "Matchup searched", "turn1": "Turn-1 lab"}
+EXTRA_TITLES = {"muselfplay": "Matchup self-play", "mxcheck": "Matrix checked with search", "mxsearch": "Matchup searched", "turn1": "Turn-1 lab", "tournament": "Fictional tournament", "topcut": "Top cut simulator", "spreads": "Tune spreads", "t1sheet": "Turn-1 plays for the brings sheet"}
 ENV.globals["tool_title"] = lambda tool: _i18n.t((TOOLS.get(tool) or (EXTRA_TITLES.get(tool, "Turn-1 lab"),))[0])
 ENV.globals["lang"] = _i18n.language
+ENV.globals["dev_models"] = dev_models
+ENV.globals["dev_model_key"] = dev_model_key
+ENV.globals["dev_arms"] = dev_arms
+ENV.globals["dev_arm_key"] = dev_arm_key
 ENV.globals["languages"] = _i18n.LANGUAGES
 def _names(xs, sep=", "):
 
@@ -1749,6 +2341,16 @@ def _names(xs, sep=", "):
 
 
 ENV.filters["names"] = _names
+
+
+def _six(xs):
+
+
+    from markupsafe import Markup, escape
+    return Markup('<span class="six-grid">' + "".join(f"<span>{escape(_names([x]))}</span>" for x in xs or []) + "</span>")
+
+
+ENV.filters["six"] = _six
 ENV.filters["dex"] = lambda v, kind: _i18n.dex(kind, v) if isinstance(v, str) else v
 
 
@@ -1792,6 +2394,60 @@ def _bucket_format(name: str) -> str:
 
 ENV.globals["bucket_format"] = _bucket_format
 
+
+def _bucket_teams(name: str) -> list[dict]:
+
+
+    from vgc_suite.core import buckets
+    try:
+        return [{"label": t.get("label") or "", "species": t.get("species") or []} for t in buckets.get(name)["teams"]]
+    except Exception:
+        return []
+
+
+ENV.globals["bucket_teams"] = _bucket_teams
+
+
+def _bucket_backup(name: str) -> str:
+
+
+    from vgc_suite.core import buckets
+    try:
+        return buckets.backup_text(name)
+    except Exception:
+        return ""
+
+
+ENV.globals["bucket_backup"] = _bucket_backup
+
+
+def _bucket_exports(name: str) -> list[str]:
+
+    from vgc_suite.core import buckets
+    try:
+        return buckets.team_exports(name)
+    except Exception:
+        return []
+
+
+ENV.globals["bucket_exports"] = _bucket_exports
+from vgc_suite.core.tournament import STRUCTURE as _TOUR_STRUCTURE
+ENV.globals["tour_structure"] = _TOUR_STRUCTURE
+
+
+def _tour_round(label: str) -> str:
+
+
+    m = re.fullmatch(r"(Swiss round|Top) (\d+)", label or "")
+    if m:
+        return _i18n.t("Swiss round {n}", n=m.group(2)) if m.group(1) == "Swiss round" else _i18n.t("Top {n}", n=m.group(2))
+    return {"Semifinals": _i18n.t("Semifinals"), "Final": _i18n.t("Final")}.get(label, label)
+
+
+ENV.filters["tour_round"] = _tour_round
+from vgc_suite.core.buckets import FIELD_MAX as _FIELD_MAX
+ENV.globals["field_max"] = _FIELD_MAX
+
 SWITCH_MIN_GAIN = 0.10
 
 
@@ -1831,6 +2487,26 @@ def their_recommended(b: dict) -> dict:
 
 
 ENV.globals["their_recommended"] = their_recommended
+
+_MXS_BRINGS: dict = {}
+
+
+def mxsearch_brings(dd_id: str, opp: str) -> dict | None:
+
+
+    hit = mxsearches().get((dd_id, opp))
+    if not hit or hit.get("status") != "done":
+        return None
+    if hit["id"] not in _MXS_BRINGS:
+        try:
+            _MXS_BRINGS[hit["id"]] = (json.loads((JOB_DIR / f"{hit['id']}.json").read_text(encoding="utf8")).get("result") or {}).get("brings")
+        except (OSError, ValueError):
+            return None
+    return _MXS_BRINGS[hit["id"]]
+
+
+ENV.globals["mxsearch_brings"] = mxsearch_brings
+ENV.globals["t1sheet_for"] = t1sheet_for
 
 def reference_cells(b: dict) -> list[tuple[int, int, str]]:
 
@@ -2012,6 +2688,49 @@ ENV.filters["ev_text"] = _ev_text
 ENV.filters["act"] = _act
 
 ENV.filters["line_label"] = lambda s: __import__("vgc_suite.core.labels", fromlist=["line_label"]).line_label(s)
+
+
+def _gimmick_first(line):
+
+
+
+    from markupsafe import Markup, escape
+    if not isinstance(line, str):
+        return line
+    tags = []
+    for tg in ("+mega", "+Z-Move", "+Dynamax", "+Tera"):
+        tags.append((tg, "Mega" if tg == "+mega" else tg[1:]))
+        tr = _i18n.t(tg)
+        if tr != tg:
+            tags.append((tr, tr.lstrip("+")))
+    out = []
+    for part in str(line).split(" · "):
+        chip = ""
+        for tg, word in tags:
+            if part.endswith(" " + tg) or f" {tg} " in part:
+                part = part.replace(" " + tg, "", 1)
+                chip = f'<span class="gm">{escape(word)}</span> '
+                break
+        out.append(chip + str(escape(part)))
+    return Markup(" · ".join(out))
+
+
+ENV.filters["gimmick_first"] = _gimmick_first
+
+
+def _t1_view(log: dict, na: str, nb: str) -> list[dict]:
+
+
+    from vgc_suite.game_views import view_from_lines
+    lines = [ln.replace(log.get("a_name") or "\0", na).replace(log.get("b_name") or "\0", nb) for ln in log.get("lines") or []]
+    try:
+        v = view_from_lines(lines, log.get("me"), [])
+    except Exception:
+        return []
+    return [t for t in v.get("turns") or [] if t.get("turn", 9) <= 1 and t.get("events")]
+
+
+ENV.globals["t1_view"] = _t1_view
 ENV.filters["roll_word"] = lambda s: __import__("vgc_suite.core.labels", fromlist=["roll_word"]).roll_word(s)
 ENV.filters["who_label"] = lambda s: __import__("vgc_suite.core.labels", fromlist=["who_label"]).who_label(s)
 ENV.filters["spread_text"] = lambda s: __import__("vgc_suite.core.labels", fromlist=["spread_text"]).spread_text(s)
@@ -2172,22 +2891,16 @@ def _bucket_names() -> list[str]:
         return []
 
 
-def _has_library() -> bool:
-
-
-    from vgc_trainer.showdown.teams import TEAM_FILES
-    return any(f.exists() for f in TEAM_FILES)
-
-
 def _has_meta_field() -> bool:
 
     from vgc_suite.core.validator import META_FIELD
     return META_FIELD.exists()
 
 
-ENV.globals.update(in_app=lambda: OPEN_WINDOW is not None, private=PRIVATE, favorites=favorites, mxchecks=mxchecks, mxsearches=mxsearches, sweep_six_paste=sweep_six_paste, team_paste=team_paste, dd_team_paste=dd_team_paste, has_mxcheck=True, smogon_month=_smogon_month, TOOLS=TOOLS, LIMITS=LIMITS, WAIT=WAIT, win_curve_svg=win_curve_svg, suite_lock=lambda: suite_lock.state(),
-                   team_buckets=_bucket_names, has_meta_field=_has_meta_field,
-                   has_library=_has_library())
+ENV.globals.update(in_app=lambda: OPEN_WINDOW is not None, browser_mode=lambda: BROWSER_MODE, private=PRIVATE, favorites=favorites, mxchecks=mxchecks, mxsearches=mxsearches, sweep_six_paste=sweep_six_paste, team_paste=team_paste, dd_team_paste=dd_team_paste, has_mxcheck=True, smogon_month=_smogon_month, TOOLS=TOOLS, LIMITS=LIMITS, WAIT=WAIT, win_curve_svg=win_curve_svg, suite_lock=lambda: suite_lock.state(),
+                   team_buckets=_bucket_names, has_meta_field=_has_meta_field)
+
+
 STATIC = {"style.css": "text/css", "app.js": "text/javascript", "sprites.js": "text/javascript", "fonts/fonts.css": "text/css",
           **{f"fonts/{n}-{s}.woff2": "font/woff2" for n in ("fredoka", "nunito") for s in ("latin", "latin-ext")}}
 
@@ -2221,6 +2934,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         if cache:
             self.send_header("Cache-Control", f"max-age={cache}")
+        elif ctype.startswith("text/html"):
+
+
+            self.send_header("Cache-Control", "no-cache")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -2259,6 +2976,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send("Not in this build.", "text/plain; charset=utf-8", 404)
         if path == "":
             return self._page("index.html", recent=self.jobs.recent(), active="home")
+        if path == "docs":
+            return self._page("docs.html", active="docs", FAST_FACTOR=FAST_FACTOR)
         if path == "about":
             from vgc_suite import __version__, about
             g = ENV.globals.get("gpu") or {}
@@ -2271,7 +2990,7 @@ class Handler(BaseHTTPRequestHandler):
                 from urllib.parse import parse_qs
                 pn = parse_qs(urlparse(self.path).query).get("panel", [""])[0]
                 rh = parse_qs(urlparse(self.path).query).get("rep", ["6"])[0]
-                return self._page("status.html", active="status", panel=pn if pn in ("ladder", "ml1", "train", "pc1", "challenge", "arena") else None,
+                return self._page("status.html", active="status", panel=pn if pn in ("ml1", "train", "pc1", "arena") else None,
                                   **status_page(float(rh) if rh in ("2", "6", "24") else 6))
             except Exception as e:
                 return self._send(f"status page error: {type(e).__name__}: {e}", "text/plain; charset=utf-8", 500)
@@ -2308,7 +3027,7 @@ class Handler(BaseHTTPRequestHandler):
                "speed": ("Speed", "speed_view", "Speed tiers of the most used Pokemon.", "Speed tiers of the Pokemon the bot faces."),
                "trends": ("Trends", "trends_view", "What is rising and falling, and what the 1300+ games play more.",
                           "What the bot faces more or less of lately, and what 1300+ opponents bring."),
-               "bot": ("The bot", "bot_view", "How the bot does against the field's archetypes.", None)}
+               }
         tab = next((t for b, t in TABS.items() if path == b or path.startswith(b + "/")), None)
         if tab is not None:
             from urllib.parse import parse_qs, unquote
@@ -2442,6 +3161,10 @@ class Handler(BaseHTTPRequestHandler):
             if FOCUS_APP is not None and self._local():
                 FOCUS_APP()
             return self._send(json.dumps({"app": "openVGCengine", "pid": os.getpid()}), "application/json")
+        if path == "app/alive":
+            if self._local():
+                globals()["APP_SEEN"] = time.monotonic()
+            return self._send(json.dumps({"ok": True}), "application/json")
         if path == "buddy/play":
             from urllib.parse import urlencode
             from vgc_suite.core.h2h_examples import ensure_local_server
@@ -2467,6 +3190,12 @@ class Handler(BaseHTTPRequestHandler):
             from urllib.parse import parse_qs as qs
             q = qs(urlparse(self.path).query)
             return self._buddy_page(q.get("msg", [])[:1], who=q.get("who", [""])[0])
+        if path == "topcut":
+            return self._page("topcut.html", active="topcut", history=self.jobs.history("topcut"))
+        if path == "tournament":
+            return self._page("tournament.html", active="tournament", history=self.jobs.history("tournament"))
+        if path == "spreads":
+            return self._page("spreads.html", active="spreads", history=self.jobs.history("spreads"))
         if path == "prep":
             return self._page("prep.html", active="prep")
         if path == "compare":
@@ -2516,7 +3245,7 @@ class Handler(BaseHTTPRequestHandler):
                 pair = _deepdive_matchup(dd, q.get("opp", [""])[0], q.get("sixth", [""])[0])
                 if pair:
                     (a, b) = [k for _, k in TEAM_FIELDS[path]]
-                    prefill = {a: pair[0], b: pair[1], **({"deep": "1", "bo3": "1"} if path == "h2h" else {"all_rows": "1"} if path == "preview" else {})}
+                    prefill = {a: pair[0], b: pair[1], **({"bo3": "1", **({"deep": "1"} if (dd.get("result") or {}).get("search") else {})} if path == "h2h" else {"all_rows": "1", **({"deep": "1"} if (dd.get("result") or {}).get("search") else {})} if path == "preview" else {})}
                     if (dd.get("params") or {}).get("format"):
                         prefill["format"] = dd["params"]["format"]
                     if path == "playout":
@@ -2538,8 +3267,8 @@ class Handler(BaseHTTPRequestHandler):
                 prefill = {"replay": q["replay"][0][:4000]}
                 if q.get("side", [""])[0] in ("both", "p1", "p2"):
                     prefill["side"] = q["side"][0]
-                if q.get("depth", [""])[0] in ("fast", "standard", "deep"):
-                    prefill["depth"] = q["depth"][0]
+                if q.get("depth", [""])[0] in ("standard", "deep"):
+                    prefill["search"] = "1"
             elif any(k in q for _, k in TEAM_FIELDS.get(path, [])):
 
 
@@ -2599,6 +3328,28 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
+        if path.startswith("job/") and path.endswith("/report"):
+
+
+            job = self.jobs.get(path[4:].rsplit("/", 1)[0])
+            r = (job or {}).get("result") or {}
+            if not job or job.get("tool") != "h2h" or not r.get("overall"):
+                return self._send("This run has no head-to-head report.", "text/plain; charset=utf-8", 404)
+            return self._page("h2h_report.html", job=job, r=r)
+        if path.startswith("job/") and path.endswith("/topcut-matrix"):
+
+            job = self.jobs.get(path[4:].rsplit("/", 1)[0])
+            r = (job or {}).get("result") or {}
+            if not job or job.get("tool") != "topcut" or not r.get("pairs"):
+                return self._send("This run has no team-against-team grid.", "text/plain; charset=utf-8", 404)
+            return self._page("topcut_matrix.html", job=job, r=r)
+        if path.startswith("job/") and path.endswith("/topcut-report"):
+
+            job = self.jobs.get(path[4:].rsplit("/", 1)[0])
+            r = (job or {}).get("result") or {}
+            if not job or job.get("tool") != "topcut" or not r.get("teams"):
+                return self._send("This run has no top cut report.", "text/plain; charset=utf-8", 404)
+            return self._page("topcut_report.html", job=job, r=r)
         if path.startswith("job/") and path.endswith("/brings-print"):
 
             job = self.jobs.get(path[4:].rsplit("/", 1)[0])
@@ -2644,7 +3395,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("job/"):
             job = self.jobs.get(path[4:])
 
-            if job is None or (job["tool"] not in TOOLS and job["tool"] not in ("turn1", "muselfplay", "mxcheck", "mxsearch")):
+            if job is None or (job["tool"] not in TOOLS and job["tool"] not in ("turn1", "muselfplay", "mxcheck", "mxsearch", "tournament", "topcut", "spreads", "t1sheet")):
                 return self._send(ENV.get_template("base.html").render(missing=True), code=404)
             ahead = self.jobs.ahead_of(job["id"]) if job["status"] == "queued" else 0
             sheets = _preview_sheets(job) if job["tool"] == "preview" and job["status"] == "done" else None
@@ -2680,7 +3431,7 @@ class Handler(BaseHTTPRequestHandler):
         sid = path.split("/")[2]
         if suite_lock.state() is not None:
             return self._locked_page()
-        c = crawler.open_session(sid, newest_checkpoint(), self.jobs.device)
+        c = crawler.open_session(sid, newest_checkpoint(), self.jobs.crawl_device)
         if c is None:
             return self._send("no such crawl", "text/plain", 404)
         nid = q.get("n", ["0"])[0]
@@ -2713,16 +3464,17 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as e:
                 return self._send(str(e), "text/plain; charset=utf-8", 400)
             try:
+                _paste_links(params)
                 a, b = _read(_team_src(params.get("a", "")), fmt, "Team A"), _read(_team_src(params.get("b", "")), fmt, "Team B")
             except BadInput as e:
                 return self._send(str(e), "text/plain; charset=utf-8", 400)
             oa, _ = _turn1_bring({**params, "ai": "c"}, "a", [], a)
             ob, _ = _turn1_bring({**params, "bi": "c"}, "b", [], b)
             names = {s: (params.get(f"name_{s}") or "").strip()[:40] or d for s, d in (("a", "Team A"), ("b", "Team B"))}
-            c = crawler.new_session([a, b], [oa["bring"], ob["bring"]], names, newest_checkpoint(), self.jobs.device, fmt=fmt)
+            c = crawler.new_session([a, b], [oa["bring"], ob["bring"]], names, newest_checkpoint(), self.jobs.crawl_device, fmt=fmt)
             return self._redirect(f"/crawler/s/{c.data['id']}")
         sid = path.split("/")[2]
-        c = crawler.open_session(sid, newest_checkpoint(), self.jobs.device)
+        c = crawler.open_session(sid, newest_checkpoint(), self.jobs.crawl_device)
         if c is None:
             return self._send("no such crawl", "text/plain", 404)
         nid = params.get("n", "0")
@@ -2772,15 +3524,16 @@ class Handler(BaseHTTPRequestHandler):
         return self.client_address[0] in ("127.0.0.1", "::1") or self.client_address[0] in _own_addresses()
 
     def _buckets_page(self, msgs: list[str] | None = None, edit: str | None = None, text: str | None = None,
-                      note: str | None = None, ok: bool = False, fmt: str | None = None) -> None:
+                      note: str | None = None, ok: bool = False, fmt: str | None = None, extra: dict | None = None) -> None:
+
 
         from vgc_suite.core import buckets
         if edit is None:
             edit = parse_qs(urlparse(self.path).query).get("edit", [""])[0]
         if edit and text is None and edit in buckets.names():
-            text, note, fmt = buckets.to_text(edit), buckets.get(edit).get("note", ""), buckets.format_of(edit)
+            text, note, fmt = buckets.to_text(edit), buckets.note_of(buckets.get(edit)), buckets.format_of(edit)
         return self._page("buckets.html", active="buckets", buckets=buckets.summaries(), msgs=msgs or [], ok=ok, edit=edit or "",
-                          text=text or "", note=note or "", fmt=fmt or ENV.globals["current_format"])
+                          text=text or "", note=note or "", fmt=fmt or ENV.globals["current_format"], **(extra or {}))
 
     def _buckets_post(self, action: str) -> None:
         from vgc_suite.core import buckets
@@ -2794,6 +3547,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._buckets_page(problems, edit=old, text=params.get("text", ""), note=params.get("note", ""), fmt=fmt)
             return self._buckets_page([_i18n.t("Saved bucket {name}: {n} {format} teams.", name=name, n=len(b['teams']), format=ENV.globals['format_short'].get(fmt, fmt))],
                                       edit=name, ok=True)
+        if action == "import":
+            prefix = params.get("prefix", "").strip() or "Showdown"
+            if not buckets.NAME_RE.fullmatch(prefix):
+                return self._buckets_page([_i18n.t("Bucket names: letters, digits, spaces, '-', '_' or '.'.")],
+                                          extra={"backup": params.get("backup", ""), "prefix": prefix})
+            got = buckets.import_backup(params.get("backup", ""), prefix)
+            if not got["teams"]:
+                return self._buckets_page([_i18n.t("No teams found: a backup's teams each start with a line like === [format] folder/name ===.")],
+                                          extra={"backup": params.get("backup", ""), "prefix": prefix})
+            bo3 = {"1": True, "0": False}.get(params.get("bo3", ""))
+            got["buddy"] = buckets.buddy_backup(got["teams"], bo3)
+            msgs = [_i18n.t("{n} teams into {bucket}.", n=k, bucket=b) for b, k in got["buckets"].items()] or [_i18n.t("No team was added.")]
+            return self._buckets_page(msgs, ok=bool(got["buckets"]), extra={"imported": got, "prefix": prefix})
         if action == "delete" and name in buckets.names():
             buckets.delete(name)
             return self._buckets_page([_i18n.t("Deleted bucket {name}.", name=name)], edit="", ok=True)
@@ -2924,6 +3690,11 @@ class Handler(BaseHTTPRequestHandler):
         tool = urlparse(self.path).path.strip("/")
         if not PRIVATE and private_route(tool):
             return self._send("Not in this build.", "text/plain; charset=utf-8", 404)
+        if tool == "app/quit":
+            if not BROWSER_MODE or QUIT_APP is None or not self._local():
+                return self._send("Not from this app.", "text/plain; charset=utf-8", 403)
+            threading.Timer(0.5, QUIT_APP).start()
+            return self._page("base.html", closed=True, standalone=True)
         if suite_lock.state() is not None and tool != "api/species":
             return self._locked_page()
         if tool == "api/cancel":
@@ -2936,6 +3707,38 @@ class Handler(BaseHTTPRequestHandler):
                     job["progress"] = _i18n.t("cancelled - it won't start")
             self.send_response(303)
             self.send_header("Location", f"/job/{jid}")
+            self.end_headers()
+            return
+        if tool == "api/rename":
+            n = min(int(self.headers.get("Content-Length") or 0), 2_000)
+            form = {k: v[0] for k, v in parse_qs(self.rfile.read(n).decode("utf8")).items()}
+            jid = form.get("id", "")
+            job = self.jobs.get(jid)
+            if job is not None and job.get("status") == "done" and job.get("tool") in ("h2h", "preview", "playout"):
+                rename_run(job, form.get("name_a", ""), form.get("name_b", ""))
+            self.send_response(303)
+            self.send_header("Location", f"/job/{jid}")
+            self.end_headers()
+            return
+        if tool == "dev/arm" and PRIVATE:
+            n = min(int(self.headers.get("Content-Length") or 0), 2_000)
+            form = {k: v[0] for k, v in parse_qs(self.rfile.read(n).decode("utf8")).items()}
+            if any(a["key"] == form.get("key") for a in dev_arms()):
+                DEV_ARM_PICK.write_text(json.dumps({"key": form["key"]}), encoding="utf8")
+                apply_dev_arm()
+            back = form.get("back") or "/"
+            self.send_response(303)
+            self.send_header("Location", back if back.startswith("/") and not back.startswith("//") else "/")
+            self.end_headers()
+            return
+        if tool == "dev/model" and PRIVATE:
+            n = min(int(self.headers.get("Content-Length") or 0), 2_000)
+            form = {k: v[0] for k, v in parse_qs(self.rfile.read(n).decode("utf8")).items()}
+            if any(m["key"] == form.get("key") for m in dev_models()):
+                DEV_MODEL_PICK.write_text(json.dumps({"key": form["key"]}), encoding="utf8")
+            back = form.get("back") or "/"
+            self.send_response(303)
+            self.send_header("Location", back if back.startswith("/") and not back.startswith("//") else "/")
             self.end_headers()
             return
         if tool == "lang":
@@ -2961,7 +3764,7 @@ class Handler(BaseHTTPRequestHandler):
             from vgc_suite.core import crawler
             from vgc_suite.core.models import newest_checkpoint
             sid, nid = tool.split("/")[2], params.get("n", "0")
-            c = crawler.open_session(sid, newest_checkpoint(), self.jobs.device)
+            c = crawler.open_session(sid, newest_checkpoint(), self.jobs.crawl_device)
             if c is None or nid not in c.data["nodes"]:
                 return self._send("no such crawl node", "text/plain", 404)
             me, side = (params.get("me") or "").strip()[:18], params.get("side") if params.get("side") in ("p1", "p2") else "p1"
@@ -3030,7 +3833,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Location", f"/job/{dd}#brings")
             self.end_headers()
             return
-        if tool not in TOOLS and tool not in ("turn1", "muselfplay", "mxcheck", "mxsearch"):
+        if tool not in TOOLS and tool not in ("turn1", "muselfplay", "mxcheck", "mxsearch", "tournament", "topcut", "spreads", "t1sheet"):
             return self._send("not found", "text/plain", 404)
         n = min(int(self.headers.get("Content-Length") or 0), 2_000_000)
         params = {k: v[0] for k, v in parse_qs(self.rfile.read(n).decode("utf8"), keep_blank_values=True).items()}
@@ -3038,6 +3841,31 @@ class Handler(BaseHTTPRequestHandler):
 
             dd = self.jobs.get(params["sheet"]) or {}
             params.update(team=(dd.get("params") or {}).get("team", ""), field=(dd.get("params") or {}).get("field", "meta"))
+        if tool == "playout" and params.get("dd") and params.get("opp") and not params.get("a"):
+
+
+
+            dd = self.jobs.get(params["dd"])
+            pair = _deepdive_matchup(dd, params["opp"], "")
+            if not pair:
+                self.send_error(404, "no such Deep Dive matchup")
+                return None
+            brings = _playout_brings(dd, params["opp"])
+            if brings.get("pick") != "you":
+                self.send_response(303)
+                self.send_header("Location", "/playout?" + urllib.parse.urlencode({"dd": params["dd"], "opp": params["opp"]}))
+                self.end_headers()
+                return None
+            brings.pop("full", None)
+            params = {"a": pair[0], "b": pair[1], "name_b": params["opp"].split(" (")[0][:40], **brings,
+                      **({"format": dd["params"]["format"]} if (dd.get("params") or {}).get("format") else {})}
+        if tool == "t1sheet" and params.get("fresh") != "1":
+            hit = t1sheet_for(params.get("dd", ""))
+            if hit:
+                self.send_response(303)
+                self.send_header("Location", f"/job/{hit['id']}")
+                self.end_headers()
+                return None
         if tool == "mxsearch":
             hit = mxsearches().get((params.get("dd"), params.get("opp")))
             if hit:
@@ -3052,7 +3880,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Location", f"/job/{hit['id']}")
                 self.end_headers()
                 return
-        jid = self.jobs.submit(tool, params)
+        jid = self.jobs.submit(tool, _paste_links(params))
         self.send_response(303)
         self.send_header("Location", f"/job/{jid}")
         self.end_headers()
@@ -3114,6 +3942,7 @@ def start(port: int = 8765, device: str | None = None, lan: bool = False, sprite
             print(f"matchups warm-up failed: {type(e).__name__}: {e}", flush=True)
     if PRIVATE:
         threading.Thread(target=_warm_matchups, daemon=True).start()
+    apply_dev_arm()
     srv = ThreadingHTTPServer(("0.0.0.0" if lan else "127.0.0.1", port), Handler)
     port = srv.server_address[1]
     return srv, (f"http://{_lan_ip()}:{port} (home network)" if lan else f"http://127.0.0.1:{port}")

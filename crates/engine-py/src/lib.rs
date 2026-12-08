@@ -39,6 +39,9 @@ struct Slot {
     views: [Option<usize>; 2],
 
     failed: bool,
+
+
+    guesses: [Option<[engine_obs::FoeGuess; 4]>; 2],
 }
 
 
@@ -234,11 +237,12 @@ impl BattlePool {
 
 
 
-    #[pyo3(signature = (team, out, as_opponent=false, open=false))]
-    fn sheet_ids(&self, team: usize, mut out: PyReadwriteArrayDyn<'_, i32>, as_opponent: bool, open: bool) -> PyResult<()> {
+
+    #[pyo3(signature = (team, out, as_opponent=false, open=false, closed=false))]
+    fn sheet_ids(&self, team: usize, mut out: PyReadwriteArrayDyn<'_, i32>, as_opponent: bool, open: bool, closed: bool) -> PyResult<()> {
         let t = self.teams.get(team).ok_or_else(|| err(format!("unknown team id {team}")))?;
         let rules = engine_core::rules::Rules::of(t.format);
-        let known = !as_opponent || rules.open_team_sheets || open;
+        let known = !as_opponent || (!closed && (rules.open_team_sheets || open));
         let out = slice_mut(&mut out, ROSTER_SIZE * engine_obs::MON_IDS, "out")?;
         out.fill(0);
         for (r, m) in t.sheet.mons.iter().enumerate() {
@@ -296,7 +300,7 @@ impl BattlePool {
                 ctx.sheets[side] = t.sheet;
                 ctx.brought[side] = b;
             }
-            self.slots[i] = Some(Slot { battle: alloc_count::counted(3, || team::new_battle_in(format, [sides[0], sides[1]], seeds[k])), ctx, views: [None, None], failed: false });
+            self.slots[i] = Some(Slot { battle: alloc_count::counted(3, || team::new_battle_in(format, [sides[0], sides[1]], seeds[k])), ctx, views: [None, None], failed: false, guesses: [None; 2] });
         }
         Ok(())
     }
@@ -348,6 +352,62 @@ impl BattlePool {
                         hist.fill(0);
                     }
                 });
+        });
+        Ok(())
+    }
+
+
+
+
+
+
+    fn set_guesses(&mut self, indices: Vec<usize>, side: u8, guesses: Vec<Vec<(String, [u8; 6], String)>>) -> PyResult<()> {
+        if indices.len() != guesses.len() || side > 1 {
+            return Err(err("set_guesses: indices and guesses must have the same length, side 0 or 1"));
+        }
+        for (&i, mons) in indices.iter().zip(&guesses) {
+            let Some(slot) = self.slots.get_mut(i).ok_or_else(|| err(format!("pool index {i} out of range")))?.as_mut() else { continue };
+            if mons.len() > 4 {
+                return Err(err("set_guesses: at most four mons a battle"));
+            }
+            let rules = slot.battle.rules();
+            let mut out = [engine_obs::FoeGuess::default(); 4];
+            for (k, (nature, points, ability)) in mons.iter().enumerate() {
+                let mut mon = slot.battle.sides[1 - side as usize].mons[k];
+                let nature_id = if nature.is_empty() { "hardy".to_string() } else { lookup::to_id(nature) };
+                mon.nature = Nature::from_id(&nature_id).ok_or_else(|| err(format!("unknown nature {nature:?}")))?;
+                mon.stat_points = *points;
+                mon.recalc_stats(rules, rules.species_data(mon.species).base_stats);
+                let ability = if ability.is_empty() { 0 } else { lookup::ability(ability).ok_or_else(|| err(format!("unknown ability {ability:?}")))? };
+                out[k] = engine_obs::FoeGuess { max_hp: mon.max_hp, stats: mon.stats, ability };
+            }
+            slot.guesses[side as usize] = Some(out);
+        }
+        Ok(())
+    }
+
+
+
+
+    fn calc(&self, py: Python<'_>, side: u8, mut out: PyReadwriteArrayDyn<'_, f32>) -> PyResult<()> {
+        if side > 1 {
+            return Err(err("side is 0 or 1"));
+        }
+        const C: usize = engine_core::calc::CALC_FEATURES;
+        let n = self.slots.len();
+        if let Some(i) = self.slots.iter().position(|s| s.as_ref().is_some_and(|s| s.guesses[side as usize].is_none())) {
+            return Err(err(format!("calc: battle {i} has no guesses for side {side} (set_guesses after every reset)")));
+        }
+        let out = slice_mut(&mut out, n * C, "out")?;
+        let slots = &self.slots;
+        py.detach(|| {
+            out.par_chunks_mut(C).zip(slots.par_iter()).for_each(|(o, slot)| match slot {
+                Some(s) => {
+                    let o: &mut [f32; C] = o.try_into().expect("chunk of CALC_FEATURES");
+                    engine_obs::encode_calc(&s.battle, side, s.guesses[side as usize].as_ref().expect("checked above"), o);
+                }
+                None => o.fill(0.0),
+            });
         });
         Ok(())
     }
@@ -758,17 +818,6 @@ impl BattlePool {
 
 
 
-    /// porygonz: closed team sheets for these battles (the opponent's unrevealed sets hidden), even in a
-    /// format whose rules show them.
-    fn set_closed_sheets(&mut self, indices: Vec<usize>, closed: bool) -> PyResult<()> {
-        for &i in &indices {
-            if let Some(slot) = self.slots.get_mut(i).ok_or_else(|| err(format!("pool index {i} out of range")))?.as_mut() {
-                slot.ctx.closed_sheets = closed;
-            }
-        }
-        Ok(())
-    }
-
     /// porygonz: show `side` a guessed sheet for its opponent in these battles - the team `teams[k]` (same
     /// species in the same order as the opponent's sheet; None clears it). The observation is then that of
     /// open sheets where everything the opponent hasn't revealed comes from the guess (`guess_view`): what
@@ -806,6 +855,18 @@ impl BattlePool {
 
 
 
+    fn set_closed_sheets(&mut self, indices: Vec<usize>, closed: bool) -> PyResult<()> {
+        for &i in &indices {
+            if let Some(slot) = self.slots.get_mut(i).ok_or_else(|| err(format!("pool index {i} out of range")))?.as_mut() {
+                slot.ctx.closed_sheets = closed;
+            }
+        }
+        Ok(())
+    }
+
+
+
+
 
 
 
@@ -821,7 +882,7 @@ impl BattlePool {
         let rules = slot.battle.rules();
         let (sheet, brought) = (&slot.ctx.sheets[side as usize], &slot.ctx.brought[side as usize]);
         let s = &slot.battle.sides[side as usize];
-        let open = slot.ctx.sheets_open(rules);
+        let open = slot.ctx.open(rules);
         let mut out = Vec::with_capacity(ROSTER_SIZE);
         for (r, sm) in sheet.mons.iter().enumerate() {
             if sm.species == 0 {
@@ -880,7 +941,7 @@ impl BattlePool {
             let team = *self.teams.get(tid).ok_or_else(|| err(format!("unknown team id {tid}")))?;
             let Some(slot) = self.slots.get_mut(i).ok_or_else(|| err(format!("pool index {i} out of range")))?.as_mut() else { continue };
             let rules = slot.battle.rules();
-            let open = slot.ctx.sheets_open(rules);
+            let open = slot.ctx.open(rules);
             let (sheet, brought) = (slot.ctx.sheets[side as usize], slot.ctx.brought[side as usize]);
             if (0..ROSTER_SIZE).any(|r| sheet.mons[r].species != team.sheet.mons[r].species) {
                 return Err(err(format!("set_sets: team {tid}'s species differ from battle {i}'s sheet")));
@@ -1098,7 +1159,7 @@ impl BattlePool {
         if battle.pending != Pending::Turn {
             return Err(err(format!("load_state: the snapshot isn't at a turn decision ({:?})", battle.pending)));
         }
-        self.slots[index] = Some(Slot { battle, ctx, views: [None, None], failed: false });
+        self.slots[index] = Some(Slot { battle, ctx, views: [None, None], failed: false, guesses: [None; 2] });
         Ok(())
     }
 
@@ -1811,6 +1872,7 @@ fn z_base_move(z_move: u16) -> u16 {
 
 fn add_constants(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("OBS_VERSION", engine_obs::OBS_VERSION)?;
+    m.add("CALC_FEATURES", engine_core::calc::CALC_FEATURES)?;
 
 
     m.add("ENGINE_BUILD", option_env!("VGC_ENGINE_BUILD"))?;

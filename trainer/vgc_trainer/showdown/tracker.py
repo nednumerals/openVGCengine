@@ -35,7 +35,9 @@ FORMATS = {None: (0, True), "gen5vgc2013": (1, False),
            "gen8vgc2020": (6, False), "gen8vgc2021": (6, False), "gen8vgc2022": (6, False)}
 TERA_FORMATS = (4, 5)
 DYNAMAX_FORMATS = (6,)
-PREVIEW_HIDES_ITEMS = (6,)
+
+
+PREVIEW_HIDES_ITEMS = (0, 4, 5, 6)
 
 GMAX_RESIDUALS = ("gmaxvinelash", "gmaxwildfire", "gmaxcannonade", "gmaxvolcalith")
 
@@ -123,6 +125,20 @@ def _any_move(name: str) -> int:
 STALL_IDS = {_any_move(n) for n in STALL_MOVES}
 METRONOME_ITEM = ve.lookup("item", "Metronome")
 EV_MOVE, EV_SWITCH, EV_FAINT = 1, 2, 3
+ZYGARDE_COMPLETE = ve.lookup("species", "zygardecomplete")
+
+PREVIEW_MASKED = ("greninja", "gourgeist", "pumpkaboo", "xerneas", "silvally", "urshifu", "dudunsparce")
+
+def preview_species(name: str) -> str:
+
+
+
+    sid = to_id(name)
+    if sid in ("zaciancrowned", "zamazentacrowned"):
+        return sid[:-7]
+    if sid == "rockruffdusk":
+        return "rockruff"
+    return next((f for f in PREVIEW_MASKED if sid.startswith(f)), name)
 
 
 def to_id(s: str) -> str:
@@ -258,6 +274,8 @@ PERISH_SONG = ve.lookup("move", "Perish Song")
 ABSORBERS = {"Lightning Rod", "Storm Drain", "Volt Absorb", "Water Absorb", "Flash Fire", "Sap Sipper", "Motor Drive", "Dry Skin",
              "Earth Eater", "Well-Baked Body", "Wind Rider", "Levitate", "Good as Gold", "Bulletproof", "Soundproof", "Telepathy"}
 ILLUSION = ve.lookup("ability", "Illusion")
+FLASH_FIRE = ve.lookup("ability", "Flash Fire")
+FLAMETHROWER = ve.lookup("move", "Flamethrower")
 SHADOW_TAG = ve.lookup("ability", "Shadow Tag")
 ARENA_TRAP, MAGNET_PULL, LEVITATE = (ve.lookup("ability", n) for n in ("Arena Trap", "Magnet Pull", "Levitate"))
 AIR_BALLOON, IRON_BALL = ve.lookup("item", "Air Balloon"), ve.lookup("item", "Iron Ball")
@@ -280,7 +298,11 @@ MUST_PRESSURE = {ve.lookup("move", n) for n in ("Imprison", "Spikes", "Stealth R
 
 
 class Tracker:
-    def __init__(self, me: str, my_sheet: list[dict], foe_sheet: list[dict], fmt: str | None = None):
+    def __init__(self, me: str, my_sheet: list[dict], foe_sheet: list[dict], fmt: str | None = None, closed: bool = False):
+
+
+
+
 
 
 
@@ -291,10 +313,13 @@ class Tracker:
             raise ValueError(f"no tracker support for format {fmt!r}")
         self.fmt = None if FORMATS[fmt][0] == 0 else fmt
         self.format_index, self.open_sheets = FORMATS[fmt]
+        self.sheets_declined = closed and self.open_sheets
+        self.open_sheets = self.open_sheets and not closed
         self.foe = "p2" if me == "p1" else "p1"
         if not self.open_sheets:
-            foe_sheet = [{"name": s.get("name") or s["species"], "species": s["species"], "item": "", "ability": "", "moves": []}
-                         for s in foe_sheet]
+
+            foe_sheet = [{"name": s.get("name") or s["species"], "species": preview_species(s["species"]), "item": "", "ability": "",
+                          "moves": []} for s in foe_sheet]
         self.mons = {self.me: [self._from_sheet(s, self.fmt) for s in my_sheet], self.foe: [self._from_sheet(s, self.fmt) for s in foe_sheet]}
         for m in self.mons[self.me] + self.mons[self.foe]:
 
@@ -315,7 +340,7 @@ class Tracker:
         if self.format_index in DYNAMAX_FORMATS:
             for s, m in zip(my_sheet, self.mons[self.me]):
                 m.gmax = bool(s.get("gigantamax"))
-        if self.format_index in PREVIEW_HIDES_ITEMS:
+        if self.format_index in PREVIEW_HIDES_ITEMS and not self.open_sheets:
             for m in self.mons[self.foe]:
                 m.item = UNKNOWN_ITEM
         self.names = {side: [to_id(s.get("name") or s["species"]) for s in sheet] for side, sheet in ((self.me, my_sheet), (self.foe, foe_sheet))}
@@ -363,6 +388,8 @@ class Tracker:
         self.started = False
         self._spent: dict = {}
         self._last_move = None
+
+        self._ff_pending = None
         self.battle_last_move = 0
         self.battle_last_move_z = False
         self.fainted_at_turn: dict[int, dict[str, int]] = {}
@@ -452,6 +479,10 @@ class Tracker:
             return
         if request.get("active"):
             self._move_request = request
+            for side_ in (self.me, self.foe):
+                for m_ in self.mons[side_]:
+                    if m_.vol.pop("choicelock_gone", None):
+                        m_.vol.pop("choicelock", None)
         party = request["side"]["pokemon"]
 
         for k, p in enumerate(party[:2]):
@@ -481,8 +512,13 @@ class Tracker:
 
                 m.item = ve.lookup("item", p["item"]) if p.get("item") else 0
                 if "transform" in m.vol and p.get("moves"):
-                    m.moves = [_request_move(x) for x in p["moves"]][:4]
-                    m.moves += [0] * (4 - len(m.moves))
+                    new = [_request_move(x) for x in p["moves"]][:4]
+                    new += [0] * (4 - len(new))
+
+
+                    m.pp = [m.pp[k] if new[k] and new[k] == m.moves[k] else (min(5, ve.max_pp(new[k], m.fmt)) if new[k] else 0)
+                            for k in range(4)]
+                    m.moves = new
             if "raw" in m.vol:
                 m.stats[1:] = m.vol["raw"]
             self._hp(side, m, cond)
@@ -504,7 +540,62 @@ class Tracker:
                 m.vol.pop("lockedmove")
 
 
+    def _flash_fire_watch(self, side: str, idx: int, mid: int, a: list[str]) -> None:
+
+
+
+
+
+
+        self._ff_pending = None
+        if not mid or move_type(mid) != move_type(FLAMETHROWER) or any(x in ("[still]", "[notarget]", "[miss]") for x in a[3:]):
+            return
+        tgt = ve.move_target(mid).lower()
+        if tgt in ("alladjacentfoes", "alladjacent"):
+            sides = (self.me, self.foe) if tgt == "alladjacent" else (self.foe if side == self.me else self.me,)
+            cands = [(s2, k) for s2 in sides for k, o in enumerate(self.mons[s2]) if o.slot is not None and not o.fainted]
+            lone = False
+        else:
+            if len(a) < 3 or len(a[2].split(": ", 1)[0]) != 3 or a[2][:2] not in (self.me, self.foe):
+                return
+            cands = [self._mon(a[2])[:2]]
+            lone = True
+        keep = []
+        for s2, k in cands:
+            o = self.mons[s2][k]
+            unknown = lone and not o.ability and "gastroacid" not in o.vol and "ngas" not in o.vol and not self.open_sheets
+            if (s2, k) != (side, idx) and "abilityflashfire" not in o.vol and (o.ability == FLASH_FIRE or unknown):
+                keep.append((s2, k))
+        if keep:
+            self._ff_pending = ((side, idx), keep, lone, set())
+
+    def _flash_fire_settle(self, kind: str, a: list[str]) -> None:
+
+
+        user, cands, lone, named = self._ff_pending
+        if kind.startswith("-"):
+            if kind == "-fail" or (kind == "-activate" and len(a) > 1 and a[1] == "move: Powder"):
+                self._ff_pending = None
+                return
+            for x in a[:2] if kind in ("-miss", "-activate", "-immune", "-block") else a[:1]:
+                if len(x.split(": ", 1)[0]) == 3 and x[:2] in (self.me, self.foe):
+                    named.add(self._mon(x)[:2])
+            return
+        self._ff_pending = None
+        for s2, k in cands:
+            o = self.mons[s2][k]
+            if (s2, k) in named or o.fainted or o.slot is None:
+                continue
+            o.vol["abilityflashfire"] = True
+            if not o.ability:
+                self._set_ability(o, FLASH_FIRE)
+            res = self.mons[user[0]][user[1]].result
+            if res is not None:
+                res["miss"] = True
+
     def _line(self, kind: str, a: list[str]) -> None:
+        if self._ff_pending is not None:
+            self._flash_fire_settle(kind, a)
         if self._last_move and kind.startswith("-"):
             user = self.mons[self._last_move[0]][self._last_move[1]]
             if user.result is not None:
@@ -526,6 +617,14 @@ class Tracker:
         if kind in ("switch", "drag"):
             side, idx, m = self._mon(a[0], real=False, details=a[1])
             m.gender = details_gender(a[1])
+            shown = a[1].split(",")[0]
+            if (side == self.foe and not self.open_sheets and to_id(shown) != to_id(m.sheet["species"])
+                    and to_id(preview_species(shown)) == to_id(m.sheet["species"])):
+
+                sp = ve.lookup("species", shown)
+                if sp and sp != m.species:
+                    m.species = sp
+                    m.types = m.live_types()
             slot = self._slot(a[0])
             if side == self.foe and m.slot is not None and m.slot != slot and not m.fainted:
 
@@ -552,6 +651,8 @@ class Tracker:
 
                 o = self.mons[side][out]
                 keys = ("confusion", "perish", "taunt", "healblock", "substitute", "trapped", "trapped_by", "gmax_trap", "gastroacid")
+                if o.fmt is not None and o.fmt.startswith("gen9champions"):
+                    keys += ("abilityflashfire",)
                 baton = (list(o.boosts), {k: o.vol[k] for k in keys if k in o.vol})
             elif out is not None and "[from] Shed Tail" in a[3:]:
 
@@ -645,6 +746,12 @@ class Tracker:
             return
         if kind == "upkeep":
             self._future_hit = None
+            for side in (self.me, self.foe):
+                for m in self.mons[side]:
+
+
+                    if m.status == "tox" and m.slot is not None and not m.fainted and m.vol.get("tox_counted") != self.turn:
+                        m.toxic_stage = min(15, m.toxic_stage + 1)
             for side in (self.me, self.foe):
                 for m in self.mons[side]:
                     if m.vol.get("protect") and m.stall_turn != self.turn:
@@ -754,13 +861,18 @@ class Tracker:
                 of = next((x[5:] for x in a[2:] if x.startswith("[of] ")), None)
                 if of and of[2] in "ab":
                     m.vol["leechseed"] = {"p1": 0, "p2": 1}[of[:2]] * 2 + "ab".index(of[2]) + 1
-            if frm and "psn" in frm and m.status == "tox":
+
+
+            if m.status == "tox" and frm and ("psn" in frm or (kind == "-heal" and frm == "[from] ability: Poison Heal")):
                 m.toxic_stage = min(15, m.toxic_stage + 1)
+                m.vol["tox_counted"] = self.turn
             return
         if kind == "-status":
             side, idx, m = self._mon(a[0])
             m.status = a[1]
             m.toxic_stage = 0
+            if a[1] == "tox" and "[from] item: Toxic Orb" in a[2:]:
+                m.vol["tox_counted"] = self.turn
             m.status_tries, m.rest_sleep = 0, "[from] move: Rest" in a[2:]
             if a[1] == "slp":
                 m.vol.pop("yawn", None)
@@ -929,10 +1041,16 @@ class Tracker:
             side, idx, m = self._mon(a[0])
             sp = ve.lookup("species", a[1].split(",")[0])
 
-            if sp and sp == ve.lookup("species", "greninja") and m.species == ve.lookup("species", "greninjaash"):
+
+            if (sp and sp == ve.lookup("species", "greninja") and m.species == ve.lookup("species", "greninjaash")
+                    and (side == self.me or self.open_sheets)):
                 sp = ve.lookup("species", "greninjabond")
             if sp:
                 old_species, m.species = m.species, sp
+                if sp == ZYGARDE_COMPLETE and not m.fainted:
+
+
+                    m.mega = True
                 m.types = m.live_types()
                 m.tera_types()
 
@@ -1046,7 +1164,9 @@ class Tracker:
 
                 m.vol["ngas"], m.ability = NEUTRALIZING_GAS, 0
             if m.vol.get("choicelock") not in (None, True) and m.vol["choicelock"] not in m.moves:
-                m.vol.pop("choicelock")
+
+
+                m.vol["choicelock_gone"] = True
             if side == self.me and m.stats:
                 m.stats[1:] = m.vol["raw"]
             return
@@ -1262,6 +1382,8 @@ class Tracker:
             of = next((x[5:] for x in a[2:] if x.startswith("[of] ")), None)
             if of:
                 o = self._mon(of)[2]
+                self._end_flash_fire(m)
+                self._end_flash_fire(o)
                 named = [x for x in a[2:4] if not x.startswith("[")]
                 if len(named) == 2 and all(named):
 
@@ -1389,6 +1511,13 @@ class Tracker:
             m.vol["recharge"] = True
             return
         if kind == "move":
+
+
+
+
+            pursuit_hit = to_id(a[1]) == "pursuit" and "[from] move: Pursuit" in a[3:]
+            if pursuit_hit:
+                a = [x for x in a if x != "[from] move: Pursuit"]
             z_name, was_z = None, False
             if self._zpower is not None and self._zpower == self._mon(a[0])[:2] and not any(x.startswith("[from]") for x in a[3:]):
                 was_z = True
@@ -1470,7 +1599,7 @@ class Tracker:
 
 
             if side == self.me and mid and mid in m.moves and not any(x.startswith("[from]") for x in a[3:]) and "charging" not in m.vol:
-                self._deduct_pp(side, m, mid, a[2] if len(a) > 2 else "")
+                self._deduct_pp(side, m, mid, "" if pursuit_hit else a[2] if len(a) > 2 else "")
             elif side == self.me and was_max and not any(x.startswith("[from]") for x in a[3:]) and m.slot is not None:
                 k = self._max_slot(m, a[1])
                 if k is not None:
@@ -1484,7 +1613,11 @@ class Tracker:
             elif side == self.me and z_name is not None:
 
 
-                base = next((x for x in m.moves if x and ve.z_move_of(m.item, m.species, x, m.fmt) == mid), 0)
+                gives = [x for x in m.moves if x and ve.z_move_of(m.item, m.species, x, m.fmt) == mid]
+
+
+                chosen = self._my_choice[m.slot] if m.slot is not None else None
+                base = m.moves[chosen] if chosen is not None and chosen < 4 and m.moves[chosen] in gives else (gives[0] if gives else 0)
                 if base:
                     self._deduct_pp(side, m, base, a[2] if len(a) > 2 else "")
             if "charging" in m.vol and "[still]" not in a[3:]:
@@ -1515,6 +1648,11 @@ class Tracker:
                 m.stall_turn = self.turn
             if m.item in CHOICE_ITEMS and not self.magic_room:
                 m.vol.setdefault("choicelock", mid)
+                if (was_max or z_name is not None) and m.vol["choicelock"] == mid:
+
+
+
+                    m.vol["choicelock_gone"] = True
             if choice_fail:
                 self._event(EV_MOVE, (side, idx), None, 0, outcome=-1)
                 self._last_move = None
@@ -1531,8 +1669,20 @@ class Tracker:
             m.last_move = max_base if was_max else mid
             m.last_move_z = was_z
             m.last_move_max = was_max
-            self._event(EV_MOVE, (side, idx), None, mid, outcome=1)
+
+
+
+            first = None
+
+            spread = next((x[9:] for x in a[3:] if x.startswith("[spread] ")), "") if mid and ve.move_category(mid) != "status" else ""
+            pos = spread.split(",")[0] if spread else ""
+            if len(pos) == 3 and pos[:2] in ("p1", "p2") and pos[2] in "ab":
+                at = [k for k, o in enumerate(self.mons[pos[:2]]) if o.slot == "ab".index(pos[2]) and not o.fainted]
+                if at and pos != a[0][:3]:
+                    first = (pos[:2], at[0])
+            self._event(EV_MOVE, (side, idx), first, mid, outcome=1)
             self._last_move = (side, idx, mid, len(self.history) - 1, a[0][:3])
+            self._flash_fire_watch(side, idx, mid, a)
             return
         if kind == "cant" and len(a) > 1 and a[1] == "Shell Trap":
 
@@ -1621,6 +1771,13 @@ class Tracker:
     @staticmethod
     def _real_ability(m: MonState) -> int:
         return m.vol["gastroacid"] if "gastroacid" in m.vol else m.vol["ngas"] if "ngas" in m.vol else m.ability
+
+    @staticmethod
+    def _end_flash_fire(m: MonState) -> None:
+
+
+        if not (m.mega and m.fmt is not None and m.fmt.startswith("gen9champions")):
+            m.vol.pop("abilityflashfire", None)
 
     @staticmethod
     def _set_ability(m: MonState, ability: int) -> None:

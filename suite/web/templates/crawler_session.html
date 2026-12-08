@@ -42,7 +42,7 @@
         <td>{% if d.options %}<select name="d{{ d.i }}"><option value=""{% if not d.forced %} selected{% endif %}>{{ _("as the dice fall") }}</option>{% for v, t in d.options %}<option value="{{ v }}"{% if d.forced and v == d.value %} selected{% endif %}>{{ t|dice_word }}</option>{% endfor %}</select>{% else %}<span class="small muted">{{ _("fixed") }}</span>{% endif %}</td></tr>{% endfor %}
     </table></div>
     <button class="btn alt" type="submit" title="{{ _('the same choices and the same dice, except the rolls you set: a sibling branch') }}">{{ _("Re-run this turn with these dice") }}</button>
-    <span class="small muted">{{ _("Rolls that stop existing (a forced miss has no damage roll) are dropped; later rolls in the turn keep their dice where they can.") }}</span>
+    <a class="small" href="/docs#crawler">{{ _("details") }}</a>
   </form></details>
   {% endif %}
   <form method="post" action="/crawler/s/{{ c.id }}/play" style="display: inline"><input type="hidden" name="n" value="{{ nid }}"><input type="hidden" name="mode" value="reroll">
@@ -55,7 +55,7 @@
   <label class="small" style="font-weight:400">{{ _("as") }} <select name="side" style="width:auto"><option value="p1">{{ NAMES[0] }}</option><option value="p2">{{ NAMES[1] }}</option></select></label>
   <label class="small" style="font-weight:400">{{ _("your name there") }} <input name="me" value="{{ line_name or '' }}" required style="width: 10em"></label>
   <button class="btn alt" type="submit">{{ _("Open it") }}</button>
-  <div class="muted">{{ _("The engine's own state - HP, status, boosts, PP, items, the field and its turns - with a new seed. Sleep and confusion turns are drawn afresh; other effects on a mon don't carry over.") }}</div>
+  <div class="muted">{{ _("HP, status, boosts, PP, items and the field carry over, with a new seed. Sleep and confusion turns are drawn afresh; other effects on a mon don't carry over.") }}</div>
   {% from "_branches.html" import branch_list %}{{ branch_list(branches if branches is defined else [], 'this position') }}
 </form>{% endif %}
 {% endif %}
@@ -77,9 +77,10 @@
       {% for slot in (0, 1) %}<div class="small">{{ s.mons[s.active[slot]].species|dex('species') }}: {% for o in sd.policy[slot] %}{{ o[0]|act }} <span class="muted">{{ (o[1] * 100)|round|int }}%</span>{{ ' · ' if not loop.last }}{% endfor %}</div>{% endfor %}
       {% if sd.lines %}
       <div class="scroll"><table class="tbl" style="margin-top: 6px">
-        <tr><th>{{ _("the search's lines") }}</th><th class="num" title="{{ _('win chance after the search (two-turn rollouts on close calls)') }}">{{ _("win") }}</th><th class="num" title="{{ _('one-turn score before the rollouts') }}">{{ _("1-turn") }}</th><th></th></tr>
-        {% for l in sd.lines[:8] %}<tr{% if loop.first %} class="picked"{% endif %}><td class="small">{{ l.label|line_label }}</td><td class="num">{{ (l.win * 100)|round|int }}%</td>
-          <td class="num small muted">{{ ((l.win1 * 100)|round|int ~ '%') if l.win1 is not none else '' }}</td>
+        {% set w1 = sd.lines|selectattr('win1', 'defined')|rejectattr('win1', 'none')|list %}
+        <tr><th>{{ _("the search's lines") }}</th><th class="num" title="{{ _('win chance after the search') }}">{{ _("win") }}</th>{% if w1 %}<th class="num" title="{{ _('one-turn score before the rollouts') }}">{{ _("1-turn") }}</th>{% endif %}<th></th></tr>
+        {% for l in sd.lines[:8] %}<tr{% if loop.first %} class="picked"{% endif %}><td class="small">{{ l.label|line_label|gimmick_first }}</td><td class="num">{{ (l.win * 100)|round|int }}%</td>
+          {% if w1 %}<td class="num small muted">{{ ((l.win1 * 100)|round|int ~ '%') if l.win1 is not none else '' }}</td>{% endif %}
           <td><button class="btn alt small use" type="button" data-side="{{ key }}" data-acts='{{ l.actions|tojson }}'>{{ _("use") }}</button></td></tr>{% endfor %}
       </table></div>
       {% endif %}
@@ -99,7 +100,7 @@
   <div class="cr-tree small">
   {% for r in rows %}<div class="cr-node{% if r.current %} current{% elif r.on_path %} onpath{% endif %}" style="padding-left: {{ r.depth * 18 }}px">
     <a href="?n={{ r.id }}">{% if r.id == '0' %}{{ _("start") }}{% elif r.kind == 'replace' %}{{ _("turn {n} replacement", n=r.turn) }}{% else %}{{ _("turn {n}", n=r.turn) }}{% endif %}</a>
-    {% if r.summary %}<span class="muted">{% for part in r.summary.split(' / ') %}{{ part|line_label }}{{ ' / ' if not loop.last }}{% endfor %}</span>{% endif %}
+    {% if r.summary %}<span class="muted">{% for part in r.summary.split(' / ') %}{{ part|line_label|gimmick_first }}{{ ' / ' if not loop.last }}{% endfor %}</span>{% endif %}
     {% for f in r.fainted %}<span class="tag">{{ _("{who} fainted", who=f|crawl_pos) }}</span>{% endfor %}{% if r.over %}<span class="tag">{{ _("game over") }}</span>{% endif %}</div>{% endfor %}
   </div>
   <p class="small muted">{{ _("Branches start where a turn was played differently or rerolled; indented rows are alternatives at that point.") }}</p>
