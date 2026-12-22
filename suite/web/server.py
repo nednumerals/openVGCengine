@@ -394,10 +394,12 @@ class Jobs:
             try:
                 from vgc_trainer import gpu_lock
                 import torch
-                from vgc_trainer.search import _CHUNKS, shrink_chunks
+                from vgc_trainer.search import _CHUNKS, fit_memory, shrink_chunks
                 from vgc_trainer.amp import free_memory
                 for attempt in range(3):
                     try:
+                        if attempt == 0:
+                            job["gpu_cap_gb"] = fit_memory(torch.device(self.device), start=True)
                         with gpu_lock.section():
                             job["result"] = getattr(self, f"_run_{job['tool']}")(job["params"])
                         if _CHUNKS:
@@ -2846,7 +2848,8 @@ def _team_id(s):
 
 
     if not isinstance(s, str) or "/" not in s or not s.endswith("/..."):
-        return s
+        from vgc_suite.core.labels import team_title
+        return team_title(s) if isinstance(s, str) else s
     return "/".join(_i18n.dex("species", x) for x in s[:-4].split("/")) + "/…"
 
 
@@ -2938,6 +2941,25 @@ class Handler(BaseHTTPRequestHandler):
 
 
             self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _watch(self, lines: list[str], bottom: str, title: str, names: dict[str, str] | None = None) -> None:
+
+        from urllib.parse import parse_qsl, urlencode
+        from vgc_suite import watch_page
+        u = urlparse(self.path)
+        q = [(k, v) for k, v in parse_qsl(u.query) if k != "watch"]
+        if dict(parse_qsl(u.query)).get("watch") != "frame":
+            return self._page("watch.html", title=title, frame=u.path + "?" + urlencode(q + [("watch", "frame")]),
+                              back=u.path + ("?" + urlencode(q) if q else ""), sandbox=watch_page.CSP.partition(" ")[2])
+        data = watch_page.page(watch_page.lines_for(lines, names), bottom, _i18n.t(
+            "Showdown's replay player could not be loaded. It comes from play.pokemonshowdown.com, so watching a game needs the internet.")).encode("utf8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Security-Policy", watch_page.CSP)
+        self.send_header("Cache-Control", "no-cache")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -3091,6 +3113,9 @@ class Handler(BaseHTTPRequestHandler):
                 g = game_view(path[12:], pov=parse_qs(urlparse(self.path).query).get("pov", [None])[0])
                 if g is None:
                     return self._send("no such game", "text/plain", 404)
+                if parse_qs(urlparse(self.path).query).get("watch"):
+                    return self._watch((game_log(path[12:]) or "").splitlines(), (g.get("human_side") if g.get("pov_human") else g.get("bot_side")) or "p1",
+                                       f"{g['players']['p1']} vs {g['players']['p2']}")
                 if not PRIVATE and not g.get("back"):
                     g.update(self._game_back())
 
@@ -3218,7 +3243,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._buckets_page()
         if path == "api/buckets":
             from vgc_suite.core import buckets
-            return self._send(json.dumps(buckets.summaries()), "application/json")
+            got = buckets.summaries()
+            for b in got if isinstance(got, list) else []:
+                for t in b.get("teams") or []:
+                    if isinstance(t, dict) and t.get("label"):
+                        t["shown"] = _team_id(t["label"])
+            return self._send(json.dumps(got), "application/json")
         if path in TOOLS or path == "slot":
             tool = "validate" if path == "slot" else path
             from urllib.parse import parse_qs as _pq
@@ -3381,6 +3411,8 @@ class Handler(BaseHTTPRequestHandler):
             us, them, me, trace = ids.get("a", "Team A"), ids.get("b", "Team B"), e["me"], e["trace"]
             if parse_qs(urlparse(self.path).query).get("side") == ["b"] and e.get("trace_b") is not None:
                 us, them, me, trace = them, us, {"p1": "p2", "p2": "p1"}[e["me"]], e["trace_b"]
+            if parse_qs(urlparse(self.path).query).get("watch"):
+                return self._watch(lines, me, f"{us} vs {them}")
             g = view_from_lines(lines, me, trace)
             g.update(won=e["won"] if me == e["me"] else not e["won"], game=e.get("game") or int(k) + 1, example=True, back=f"/job/{jid}",
                      us=us, them=them)
@@ -3391,7 +3423,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not job["result"].get("full"):
                     g.update(result=None)
             return self._page("game.html", active={"turn1": "preview", "playout": "playout", "fieldplay": "fieldplay"}.get(job["tool"], "h2h"),
-                              g=g, pct=pct, pct0=pct0)
+                              g=g, pct=pct, pct0=pct0, side_b=me != e["me"])
         if path.startswith("job/"):
             job = self.jobs.get(path[4:])
 
